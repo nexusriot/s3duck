@@ -21,6 +21,11 @@ TICK_INTERVAL_MS = 600             # UI tick
 CREDENTIAL_CHECK_INTERVAL_MS = 60 * 1000
 # How long to wait before re-queueing a job the service asked us to retry.
 AUTO_RETRY_DELAY_MS = 5000
+# Queued jobs that may run side by side when they touch nothing in common
+# (core/job_footprint.py). Each job still moves "files at once" files with
+# "connections per file" each, so the total is a product; kept small.
+DEFAULT_PARALLEL_JOBS = 2
+MAX_PARALLEL_JOBS = 8
 # Entries fetched for one listing before it stops and says so. A prefix that
 # large is not browsable anyway; Search is the tool for it.
 DEFAULT_LISTING_LIMIT = 50000

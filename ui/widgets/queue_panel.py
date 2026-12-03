@@ -7,6 +7,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 from core.formatting import _scaled_bar_values
+from core.job_footprint import EXCLUSIVE
 from core.queue_state import sse_c_md5
 
 
@@ -78,6 +79,13 @@ class _QEntry:
         self.pause_requested = False
         # Called once the job really ends (not on a pause); see transfers.
         self.on_finished = None
+        # What the job reads and writes, so the queue can run it beside
+        # others (core.job_footprint). Exclusive until the queue works it
+        # out: an entry built by hand runs alone.
+        self.footprint = EXCLUSIVE
+        # Bytes this run has moved, for its history record.
+        self.bytes_done = 0
+        self.bytes_total = 0
 
 
 class _QueueRow(QWidget):

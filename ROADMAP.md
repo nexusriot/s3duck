@@ -155,6 +155,12 @@ forms and SSE-C landed in 0.27.0. What is left:
   Lock settings, which need calls of their own.
 - Drag-out must download the selection before the drag can start (Qt drags
   are synchronous); a large selection means a visible preparation dialog.
+- Jobs that run side by side are kept apart by what they touch, judged
+  conservatively: a key counts as a prefix (`logs/a` also covers
+  `logs/a.bak`), a job of more than 64 keys is summarised by their common
+  prefix, and a cross-profile job runs alone. A wider footprint only costs
+  parallelism. Connections multiply: jobs × files × connections per file,
+  all still under the one bandwidth limit.
 - A whole-folder download inside a parallel batch multiplies workers
   (files-in-flight × chunk fan-out); concurrency is bounded but can exceed
   the configured file parallelism.
@@ -297,3 +303,16 @@ forms and SSE-C landed in 0.27.0. What is left:
 - External editing uploads in one PUT and so stops at 100 MiB; an editor
   that keeps the file open and writes it in pieces may be uploaded more than
   once while it saves.
+- S3 Batch Operations is offered on AWS endpoints only: it is an AWS
+  control-plane API (`s3control`) with no MinIO or Ceph equivalent. The job
+  runs in the bucket's region, under an IAM role the user creates; the app
+  writes that role's policy but does not create the role itself.
+- Batch jobs cover tags, Glacier restores, storage-class changes and copies.
+  Lambda, ACL, Object Lock retention and legal hold, replication and
+  checksum operations are not offered yet; jobs of those kinds created
+  elsewhere still show in the monitor and can be confirmed or cancelled.
+- A batch copy or class change is a single CopyObject per object, so objects
+  over 5 GiB fail as tasks and are listed in the job's report.
+- Letting S3 build the object list from a prefix needs a boto3 new enough to
+  know `ManifestGenerator`; with an older one only an inventory report or a
+  CSV manifest can be the source, and the dialog says so.

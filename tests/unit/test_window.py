@@ -4285,12 +4285,19 @@ class _QueueHarness(main_window.TransferQueueMixin):
             rows_cleared=types.SimpleNamespace(connect=lambda _slot: None))
         self.history = []
         self.started = []
+        self._transfer_queue = []
+        self._closing = False
+        self.thread = None
+        self.worker = None
 
     def log(self, message):
         pass
 
     def transfers_active(self):
         return False
+
+    def max_parallel_jobs(self):
+        return 2
 
     def statusBar(self):
         return Mock()

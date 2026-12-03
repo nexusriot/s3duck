@@ -8,6 +8,7 @@ import time
 from PyQt6.QtCore import QThread, QTimer, Qt, pyqtSlot
 from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox, QSystemTrayIcon
 from core.formatting import format_completion_notification
+from core.job_footprint import EXCLUSIVE, job_footprint, runnable
 from core.locations import CROSS_PROFILE_METHODS
 from core.queue_state import (
     ITEM_RESUMABLE_METHODS, describe_pending, parse_pending, remaining_job,
@@ -17,8 +18,8 @@ from core.naming import _human_bytes
 from datetime import datetime
 from model import plan_prefix_download, prefix_of
 from ui.constants import (
-    AUTO_RETRY_DELAY_MS, EMA_ALPHA, RATE_WINDOW_SEC,
-    STALL_DECAY_INTERVAL_SEC,
+    AUTO_RETRY_DELAY_MS, DEFAULT_PARALLEL_JOBS, EMA_ALPHA, MAX_PARALLEL_JOBS,
+    RATE_WINDOW_SEC, STALL_DECAY_INTERVAL_SEC,
 )
 from ui.dialogs.history import OverwriteDialog, TransferHistoryDialog
 from ui.widgets.queue_panel import _QEntry
@@ -30,6 +31,14 @@ try:
     from PyQt6 import sip
 except ImportError:
     sip = None
+
+
+# Jobs whose worker reports bytes; the rest only count rows.
+BYTE_METHODS = ("upload", "download", "sync", "zip_download")
+_PROGRESS_PREFIX = {
+    "download": "Downloading…", "upload": "Uploading…",
+    "sync": "Syncing…", "zip_download": "Archiving…",
+}
 
 
 class TransferQueueMixin:
@@ -54,28 +63,80 @@ class TransferQueueMixin:
                 "region": model.profile_region,
                 "credential_id": hashlib.sha256(identity.encode()).hexdigest()}
 
-    def transfers_active(self) -> bool:
-        if self.thread is None:
+    @staticmethod
+    def _transfer_thread_alive(th) -> bool:
+        if th is None:
             return False
-
         if sip is not None:
             try:
-                if sip.isdeleted(self.thread):
-                    self.thread = None
-                    self.worker = None
+                if sip.isdeleted(th):
                     return False
             except Exception:
                 pass
         try:
-            return self.thread.isRunning()
+            return bool(th.isRunning())
         except RuntimeError:
+            return False
+
+    def _running_entries(self) -> list:
+        """The jobs running now, oldest first, minus any whose thread died."""
+        running = self.__dict__.setdefault("_running", {})
+        for eid, entry in list(running.items()):
+            if not self._transfer_thread_alive(entry.thread):
+                running.pop(eid, None)
+        return list(running.values())
+
+    def _sync_active_refs(self):
+        """
+        Keep ``thread``, ``worker`` and ``_active_entry`` naming the newest
+        running job. They were the whole queue's state when it ran one job at
+        a time; code that only asks "is anything running?" still reads them.
+        """
+        running = list(self.__dict__.get("_running", {}).values())
+        newest = running[-1] if running else None
+        self._active_entry = newest
+        self.thread = newest.thread if newest is not None else None
+        self.worker = newest.worker if newest is not None else None
+
+    def transfers_active(self) -> bool:
+        if self._running_entries():
+            return True
+        if self.thread is None:
+            return False
+        if not self._transfer_thread_alive(self.thread):
             self.thread = None
             self.worker = None
             return False
+        return True
 
-    def _on_batch_progress(self, done, total):
-        self._smooth_total = max(1, int(total))
-        self._smooth_done = max(0, int(done))
+    def max_parallel_jobs(self) -> int:
+        """How many queued jobs may run side by side (1 = one at a time)."""
+        try:
+            n = int(self.store.get("parallel_jobs", DEFAULT_PARALLEL_JOBS))
+        except (TypeError, ValueError):
+            n = DEFAULT_PARALLEL_JOBS
+        return max(1, min(n, MAX_PARALLEL_JOBS))
+
+    def _on_entry_bytes(self, entry, done, total):
+        """
+        One job's byte progress, folded into the status bar's single bar.
+
+        The bar shows everything that has moved since it appeared: a job that
+        finishes stays in the sum, so the bar never runs backwards while its
+        neighbours carry on.
+        """
+        entry.bytes_done = max(0, int(done))
+        entry.bytes_total = max(0, int(total))
+        progress = self.__dict__.setdefault("_bar_progress", {})
+        progress[entry.entry_id] = (entry.bytes_done, entry.bytes_total)
+        self._smooth_done = sum(d for d, _t in progress.values())
+        self._smooth_total = max(1, sum(t for _d, t in progress.values()))
+
+    def _bar_prefix(self, running_byte_entries) -> str:
+        if len(running_byte_entries) == 1:
+            return _PROGRESS_PREFIX.get(running_byte_entries[0].method,
+                                        "Transferring…")
+        return f"{len(running_byte_entries)} transfers…"
 
     def _on_tick(self):
         now = time.time()
@@ -121,6 +182,13 @@ class TransferQueueMixin:
         if self._smooth_total > 0:
             pct = int((self._smooth_done / self._smooth_total) * 100)
             pct = min(100, max(0, pct))
+        # A job beside the others that has not reported its size yet is not
+        # in the total, so a full bar would claim "Done" while it is waiting
+        # for its first bytes.
+        unsized = any(e.method in BYTE_METHODS and not e.bytes_total
+                      for e in self._running_entries())
+        if unsized:
+            pct = min(pct, 99)
 
         self.pb.setMaximum(100)
         self.pb.setValue(pct)
@@ -226,6 +294,10 @@ class TransferQueueMixin:
             profile=self.profile_name,
         )
         entry.auto_retries = int(auto_retries or 0)
+        entry.footprint = job_footprint(
+            method, job, entry.source_bucket or entry.bucket,
+            cross_profile=(dest_model is not None
+                           or method in CROSS_PROFILE_METHODS))
         self._queue_next_id += 1
         # Kept so a failed/cancelled row can be re-run from the queue panel.
         self._queue_entries[entry.entry_id] = entry
@@ -237,11 +309,11 @@ class TransferQueueMixin:
             entry.status = "paused"
             self._queue_panel.update_status(entry)
             self.log(f"paused {method}: {label}")
-        elif self.transfers_active():
-            self._transfer_queue.append(entry)
-            self.log(f"queued {method}: {label}")
         else:
-            self._start_transfer(entry)
+            self._transfer_queue.append(entry)
+            self._schedule_queue()
+            if entry.status == "queued":
+                self.log(f"queued {method}: {label}")
         self._persist_queue()
         return entry
 
@@ -294,27 +366,28 @@ class TransferQueueMixin:
             entry.started_at = time.time()
         entry.status = "running"
         entry.pause_requested = False
+        entry.bytes_done = 0
+        entry.bytes_total = 0
         self._queue_panel.update_status(entry)
-        self._active_entry = entry
-        self._persist_queue()
 
-        self.thread = QThread(self)
+        thread = QThread(self)
         # Its own boto3 client, so a region rebind inside the transfer cannot
         # race whatever the main thread reads from the shared model. The
         # binding cache is still shared, so discoveries are not lost.
-        self.worker = Worker(self._worker_model_for(entry), job,
-                             dest_model=entry.dest_model,
-                             if_none_match=entry.if_none_match)
-        self.worker.moveToThread(self.thread)
+        worker = Worker(self._worker_model_for(entry), job,
+                        dest_model=entry.dest_model,
+                        if_none_match=entry.if_none_match)
+        worker.moveToThread(thread)
 
-        entry.thread = self.thread
-        entry.worker = self.worker
+        entry.thread = thread
+        entry.worker = worker
+        self._persist_queue()
 
-        m = getattr(self.worker, method)
-        self.thread.started.connect(m)
+        m = getattr(worker, method)
+        thread.started.connect(m)
 
-        self.worker.progress.connect(self.report_logger_progress)
-        self.worker.error.connect(self._on_transfer_error)
+        worker.progress.connect(self.report_logger_progress)
+        worker.error.connect(self._on_transfer_error)
 
         entry.error = None
         entry.error_details = ""
@@ -327,27 +400,39 @@ class TransferQueueMixin:
             _entry.error_details = text
             _entry.error_transient = bool(transient)
 
-        self.worker.error.connect(_record_error)
-        self.worker.details.connect(_record_details)
-        self.worker.item_done.connect(entry.done_items.add)
+        worker.error.connect(_record_error)
+        worker.details.connect(_record_details)
+        worker.item_done.connect(entry.done_items.add)
 
-        def _transfer_ui_start(prefix_text: str):
-            self.pb.reset()
-            self.pb.setValue(0)
-            self.pb.show()
-            self._status_prefix = prefix_text
-            self.status_text.setText("Preparing…")
-            self._smooth_total = 1
-            self._smooth_done = 0
-            self._rate_samples = []
-            self._smooth_rate_bps = 0.0
-            self._last_tick_time = 0.0
-            self._last_tick_bytes = 0
-            self._tick_timer.start()
-            self.worker.batch_progress.connect(self._on_batch_progress)
+        def _other_byte_jobs():
+            return [e for e in self._running_entries()
+                    if e is not entry and e.method in BYTE_METHODS]
+
+        def _transfer_ui_start():
+            others = _other_byte_jobs()
+            if not others:
+                # The bar appears: it starts from nothing.
+                self.pb.reset()
+                self.pb.setValue(0)
+                self.pb.show()
+                self.status_text.setText("Preparing…")
+                self._bar_progress = {}
+                self._smooth_total = 1
+                self._smooth_done = 0
+                self._rate_samples = []
+                self._smooth_rate_bps = 0.0
+                self._last_tick_time = 0.0
+                self._last_tick_bytes = 0
+                self._tick_timer.start()
+            self._status_prefix = self._bar_prefix(others + [entry])
 
         def _transfer_ui_stop():
             if self._closing:
+                return
+            others = _other_byte_jobs()
+            if others:
+                # Someone else still owns the bar.
+                self._status_prefix = self._bar_prefix(others)
                 return
             try:
                 self._on_tick()
@@ -358,46 +443,33 @@ class TransferQueueMixin:
             except Exception:
                 pass
             self.pb.hide()
+            self._bar_progress = {}
 
-        if method == "download":
-            _transfer_ui_start("Downloading…")
-            self.thread.finished.connect(_transfer_ui_stop)
-
-        if method == "upload":
-            _transfer_ui_start("Uploading…")
-            self.thread.finished.connect(_transfer_ui_stop)
-
-        if method == "sync":
-            _transfer_ui_start("Syncing…")
-            self.thread.finished.connect(_transfer_ui_stop)
-
-        if method == "zip_download":
-            _transfer_ui_start("Archiving…")
-            self.thread.finished.connect(_transfer_ui_stop)
-
-        if method in ("upload", "download", "sync", "zip_download"):
+        if method in BYTE_METHODS:
+            _transfer_ui_start()
+            thread.finished.connect(_transfer_ui_stop)
             eid = entry.entry_id
 
-            def _on_queue_bytes(done, total, _eid=eid):
+            def _on_queue_bytes(done, total, _eid=eid, _entry=entry):
                 if self._closing:
                     return
+                self._on_entry_bytes(_entry, done, total)
                 self._queue_panel.update_byte_progress(_eid, done, total)
 
-            self.worker.batch_progress.connect(_on_queue_bytes)
+            worker.batch_progress.connect(_on_queue_bytes)
 
         def _reenable_after_thread():
             if not self._closing:
                 QTimer.singleShot(0, self.enable_action_buttons)
 
         def _clear_thread_refs():
-            self.thread = None
-            self.worker = None
-            self._active_entry = None
+            self.__dict__.get("_running", {}).pop(entry.entry_id, None)
+            self._sync_active_refs()
             if self._closing:
                 return
             try:
                 if getattr(self, "btnCancel", None) is not None:
-                    self.btnCancel.setEnabled(False)
+                    self.btnCancel.setEnabled(self.transfers_active())
             except Exception:
                 pass
             QTimer.singleShot(0, self._queue_start_next)
@@ -454,8 +526,9 @@ class TransferQueueMixin:
 
             # _smooth_done only tracks byte-progress methods; for the rest it
             # still holds the previous transfer's total.
-            if method in ("upload", "download", "sync", "zip_download"):
-                self._record_history(entry, done_bytes=self._smooth_done)
+            if method in BYTE_METHODS:
+                self._record_history(
+                    entry, done_bytes=getattr(entry, "bytes_done", 0))
             else:
                 self._record_history(entry)
 
@@ -470,14 +543,18 @@ class TransferQueueMixin:
             if need_refresh:
                 QTimer.singleShot(0, lambda: self.navigate(force=True))
 
-        self.worker.finished.connect(_on_worker_finished)
-        self.worker.finished.connect(self.thread.quit)
-        release_worker_on_finish(self.thread, self.worker)
-        self.thread.finished.connect(_clear_thread_refs)
-        self.thread.finished.connect(self.thread.deleteLater)
-        self.thread.finished.connect(_reenable_after_thread)
+        worker.finished.connect(_on_worker_finished)
+        worker.finished.connect(thread.quit)
+        release_worker_on_finish(thread, worker)
+        thread.finished.connect(_clear_thread_refs)
+        thread.finished.connect(thread.deleteLater)
+        thread.finished.connect(_reenable_after_thread)
 
-        self.thread.start()
+        thread.start()
+        # Registered only once the thread runs: _running_entries drops any
+        # entry whose thread is not running, which before start() is all.
+        self.__dict__.setdefault("_running", {})[entry.entry_id] = entry
+        self._sync_active_refs()
         self.disable_action_buttons()
 
     def _worker_model_for(self, entry: '_QEntry'):
@@ -511,15 +588,35 @@ class TransferQueueMixin:
             model._client = None
         return model
 
+    def _schedule_queue(self):
+        """
+        Start every queued job that may run now, and return how many did.
+
+        A job starts when a slot is free and it touches nothing a running
+        job, or a job queued ahead of it, writes (core.job_footprint). Jobs
+        that do conflict keep their queue order, as when one ran at a time.
+        """
+        if self._closing:
+            return 0
+        running = self._running_entries()
+        if not running and self.transfers_active():
+            # A transfer this queue does not track holds the slot.
+            return 0
+        for entry in self._transfer_queue:
+            if getattr(entry, "footprint", None) is None:
+                entry.footprint = EXCLUSIVE
+        chosen = runnable(self._transfer_queue, running,
+                          self.max_parallel_jobs())
+        for entry in chosen:
+            self._transfer_queue.remove(entry)
+            self._start_transfer(entry)
+        return len(chosen)
+
     def _queue_start_next(self):
-        if self.transfers_active():
-            return
-        if not self._transfer_queue:
+        self._schedule_queue()
+        if not self._transfer_queue and not self.transfers_active():
             # Queue drained — report the batch once, not once per job.
             self._notify_transfers_finished()
-            return
-        entry = self._transfer_queue.pop(0)
-        self._start_transfer(entry)
 
     def _notify_transfers_finished(self):
         stats = self._batch_stats
@@ -546,16 +643,18 @@ class TransferQueueMixin:
             pass
 
     def _on_queue_cancel_requested(self, entry_id: int):
-        if self._active_entry is not None and self._active_entry.entry_id == entry_id:
-            # Cancel only the running entry; queued entries keep waiting and
-            # start once this one stops. (cancel_transfers aborts the whole
+        running = {e.entry_id: e for e in self._running_entries()}
+        if entry_id in running:
+            # Cancel only this running entry; the others carry on and queued
+            # entries start as slots free. (cancel_transfers aborts the whole
             # queue and stays on Esc / the toolbar Cancel button.)
+            target = running[entry_id]
             self.statusBar().showMessage("Canceling…", 2000)
             # A Cancel pressed while it was pausing is still a Cancel.
-            self._active_entry.pause_requested = False
+            target.pause_requested = False
             try:
-                if self.worker is not None:
-                    self.worker.cancel()
+                if target.worker is not None:
+                    target.worker.cancel()
             except Exception:
                 pass
             return
@@ -565,6 +664,8 @@ class TransferQueueMixin:
                 self._transfer_queue.pop(i)
                 self._queue_panel.update_status(e)
                 self._persist_queue()
+                # Something queued behind it may have been waiting on it.
+                self._schedule_queue()
                 return
         entry = self._queue_entries.get(entry_id)
         if entry is not None and entry.status == "paused":
@@ -585,13 +686,13 @@ class TransferQueueMixin:
         entry = self._queue_entries.get(int(entry_id))
         if entry is None:
             return False
-        if entry is self._active_entry and entry.status == "running":
+        if entry in self._running_entries() and entry.status == "running":
             entry.pause_requested = True
             entry.status = "pausing"
             self._queue_panel.update_status(entry)
             try:
-                if self.worker is not None:
-                    self.worker.cancel()
+                if entry.worker is not None:
+                    entry.worker.cancel()
             except Exception:
                 pass
             return True
@@ -601,6 +702,8 @@ class TransferQueueMixin:
             self._queue_panel.update_status(entry)
             self.log(f"{entry.method} paused")
             self._persist_queue()
+            if not getattr(self, "_pausing_all", False):
+                self._schedule_queue()
             return True
         return False
 
@@ -633,11 +736,9 @@ class TransferQueueMixin:
         entry.status = "queued"
         self._queue_panel.update_status(entry)
         self.log(f"resuming {entry.method}: {entry.label}")
-        if self.transfers_active():
-            self._transfer_queue.append(entry)
-            self._persist_queue()
-        else:
-            self._start_transfer(entry)
+        self._transfer_queue.append(entry)
+        self._schedule_queue()
+        self._persist_queue()
         return True
 
     def pause_all_transfers(self):
@@ -651,10 +752,14 @@ class TransferQueueMixin:
             for entry in held:
                 self._set_retried(entry, False)
             self.log(f"held back {len(held)} pending automatic retry(ies)")
-        for entry in list(self._transfer_queue):
-            self.pause_entry(entry.entry_id)
-        if self._active_entry is not None:
-            self.pause_entry(self._active_entry.entry_id)
+        self._pausing_all = True
+        try:
+            for entry in list(self._transfer_queue):
+                self.pause_entry(entry.entry_id)
+            for entry in self._running_entries():
+                self.pause_entry(entry.entry_id)
+        finally:
+            self._pausing_all = False
 
     def resume_all_transfers(self):
         for entry in sorted(self._queue_entries.values(),
@@ -1093,22 +1198,23 @@ class TransferQueueMixin:
         if dropped:
             self.log(f"dropped {len(dropped)} pending automatic retry(ies)")
 
-        if not self.transfers_active() or self.worker is None:
+        running = self._running_entries()
+        if not running:
             return
 
         self.statusBar().showMessage("Canceling…", 2000)
 
-        try:
-            if self.worker is not None:
-                self.worker.cancel()
-        except Exception:
-            pass
-
-        try:
-            if self.thread is not None:
-                self.thread.requestInterruption()
-        except Exception:
-            pass
+        for entry in running:
+            try:
+                if entry.worker is not None:
+                    entry.worker.cancel()
+            except Exception:
+                pass
+            try:
+                if entry.thread is not None:
+                    entry.thread.requestInterruption()
+            except Exception:
+                pass
         try:
             self.btnCancel.setEnabled(False)
         except Exception:

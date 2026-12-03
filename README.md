@@ -2,8 +2,15 @@
 
 Simple cross-platform GUI client for S3-compatible object storage (AWS S3, MinIO, Ceph, and others).
 
-![ListBuckets](resources/buckets.png)
-![Screenshot](resources/screenshot.png)
+![The bucket list](resources/screenshots/buckets.png)
+
+*Inside a bucket, with location tabs: two uploads run side by side in the transfer queue while a download waits its turn.*
+
+![A bucket with two uploads running at once](resources/screenshots/screenshot.png)
+
+*Dual pane (`F3`): the bucket beside a local folder, with the finished queue below.*
+
+![Dual pane with a local folder](resources/screenshots/dual_pane.png)
 
 ---
 
@@ -69,7 +76,8 @@ GitHub Actions (`.github/workflows/ci.yml`) runs four jobs on every push to
 - **Additional checksums** — upload with CRC32/SHA1/SHA256, plus CRC32C and CRC64NVME (AWS's own current default) where `awscrt` is installed. Every CRC is requested as a whole-object checksum, so multipart objects stay verifiable unlike a multipart ETag — where the installed boto3 is old enough not to know `ChecksumType`, the upload drops to a per-part composite rather than failing. The list is built from what this machine can *recompute*, not from what S3 accepts: an algorithm we could send but not reproduce would make every verified download a verification that never happened, so the two halves appear and disappear together (Tools → Diagnostics…, which names the ones available here)
 - **Checksum verification** — optionally compare each downloaded file against the object's stored digest and fail the transfer on a mismatch, for every file of a whole-folder download as much as for a single object. A multipart object is settled by asking the service for its real part boundaries (`GetObjectAttributes`) and rebuilding the composite digest from them, so "multipart, not comparable" is now the exception rather than the rule; where a backend does not implement that call, verification still degrades to reporting the object as not comparable rather than failing it (the end-to-end suite calls it against MinIO and prints how many parts came back, but passes either way)
 - **Parallel transfers** — configurable number of files moving at once *and* multipart connections within each file; applies to uploads, downloads (including whole prefixes) and sync
-- **Transfer settings** — files in flight, connections per file, bandwidth limit, multipart part size and threshold, resumable uploads, automatic retry of transient failures, the per-listing entry limit, the session log file, Content-Type detection with its override table, the upload rules by destination, download verification, completion notifications, plus the storage class, checksum and server-side encryption (SSE-S3 / SSE-KMS) applied to uploads — all persisted across sessions and shared by every profile
+- **Jobs side by side** — the queue runs up to *Jobs run at once* (Transfer settings, default 2, at most 8) jobs together, so a quick rename no longer waits behind a 50 GB upload. Each job declares the key prefixes and local paths it reads and writes (`core/job_footprint.py`), and two jobs overlap only when neither writes what the other touches; a job that would see another's effects keeps its queue order exactly as before. A job the planner cannot describe — a cross-profile copy, an unfamiliar row shape — runs alone. The status bar sums every running job into one bar
+- **Transfer settings** — jobs run at once, files in flight, connections per file, bandwidth limit, multipart part size and threshold, resumable uploads, automatic retry of transient failures, the per-listing entry limit, the session log file, Content-Type detection with its override table, the upload rules by destination, download verification, completion notifications, plus the storage class, checksum and server-side encryption (SSE-S3 / SSE-KMS) applied to uploads — all persisted across sessions and shared by every profile
 - **Overwrite protection** — uploads (dialog, folder upload, drag-in and the dual pane's `F5`), downloads (single files *and* whole folders), copies, moves, renames and pastes all detect existing destinations and offer Skip / Overwrite / Cancel. For uploads the answer is then *enforced by the service*: unless you chose Overwrite, every write carries an `If-None-Match` precondition, so an object that appears after the check — the gap a check-then-write always leaves — is refused and reported as skipped instead of being replaced. A backend without conditional writes — or an installed boto3 too old to send the header, which is what a distribution package often pins — degrades to the old check-then-write and says so in the log. The answer travels with the job, so a retry — an automatic one included — and a re-run from history keep it instead of overwriting on the second attempt
 - **Sync with a local folder** (`Ctrl+E`) — compare a directory against a prefix in either direction, review a dry-run plan (upload / download / delete / skip with a reason per file), then run it through the queue; supports exclude globs (`*.tmp`, `node_modules/`) and optionally deleting extras at the destination
 - **Two-way sync** ("Both ways" in the Sync dialog) — copies what changed on either side to the other and propagates deletions, using a small state file per folder/prefix pair (`~/.config/s3duck/two_way/`) written after successful runs, so "missing here" can be told apart as "new there" or "deleted here". A file changed on both sides — or changed on one and deleted on the other — is a **conflict**: listed, never overwritten, and resolved per file with Keep local / Keep bucket. The first run never deletes anything; a file on both sides with no history is settled by its MD5 where the ETag allows it, and is a conflict otherwise. Failed, cancelled, paused or rejected runs keep the previous history, and excluded or unplanned paths are not marked synchronized
@@ -129,6 +137,7 @@ GitHub Actions (`.github/workflows/ci.yml`) runs four jobs on every push to
 - **Duplicate finder** (Tools → Find duplicates, `Ctrl+Shift+D`) — group objects holding identical content by size + ETag at the cost of a listing, showing reclaimable space; select all-but-newest/oldest and delete the redundant copies. Objects whose ETags cannot settle the question (multipart vs single-part) are listed separately and never auto-selected — "Confirm candidates" then settles them from each object's stored digests, without downloading either copy, where the backend can supply one
 - **Bucket usage stats** — total size and object count, breakdown by file category with a pie chart, top folder groups, a storage-class breakdown and the largest objects. Calculated explicitly with the usage action; moving the selection never starts a scan
 - **Inventory report** (Tools → Inventory report…) — read the bucket's latest S3 Inventory report (CSV) instead of listing it: totals and storage classes by prefix, plus confirmed duplicates when the report carries ETags. A handful of GETs instead of a listing of a hundred million objects, at the price of being up to a day or a week old, which the dialog says
+- **S3 Batch Operations** (Tools → Batch operations…, Tools → Batch jobs…, AWS only) — hand S3 a change across millions of objects and let it do the work server-side: replace or delete tags, restore from Glacier/Deep Archive, change storage class, or copy to another bucket or prefix. The objects come from a prefix (S3 builds the list, optionally only Glacier/Deep Archive or one class), the latest inventory report, or a CSV manifest. Jobs are created waiting for confirmation, so nothing changes until S3 has counted the objects and you press Run in the job monitor, which also cancels, re-prioritises and shows each job's failures and report location. The dialog writes the IAM trust and permission policy the job's role needs, scoped to exactly the buckets involved
 - **Command line** (`s3duck-cli`) — `ls`, `cp` and `sync` with the app's saved profiles (or `--endpoint` and environment keys), the same sync planner and the same path-traversal guard; this is how a sync runs at 02:00 with the app closed: a crontab line
 - **Size explorer** (Tools → Size explorer…) — a treemap of the bucket by prefix, drilling down on a click. Area is the only encoding that makes a 400 GB folder look like one, which a breakdown by file category cannot
 - **Integrity manifest** (Tools → Export manifest…, then Tools → Verify against manifest…) — record what a prefix holds as a CSV, then later ask what has gone missing, been added, or changed. Both directions cost one listing, so it is affordable on a bucket you would never hash
@@ -468,6 +477,7 @@ s3duck/
 │   ├── entries.py       Item, FSObjectType, PrefixDownloadPlan
 │   ├── profile.py       ProfileSettings — one connection, by name not position
 │   ├── queue_state.py   The transfer queue as JSON: what survives a restart
+│   ├── job_footprint.py What a queued job reads and writes; which may run together
 │   ├── local_files.py   The local pane's ordering and name rules
 │   ├── acl.py           ACL grants: parse, build, spot the public ones
 │   ├── retention.py     Which Object Lock retention changes are allowed
@@ -475,6 +485,7 @@ s3duck/
 │   ├── replication.py   Replication rules, summarised
 │   ├── trash.py         The .trash/ convention: delete as a move, and back
 │   ├── inventory.py     S3 Inventory manifests and CSV reports
+│   ├── batch_ops.py     S3 Batch Operations: a job as CreateJob, its IAM policy, its status
 │   ├── point_in_time.py What restoring a prefix to a moment changes
 │   ├── two_way.py       Two-way sync planning and its state file
 │   └── qr.py            QR code encoder for presigned links
@@ -491,7 +502,8 @@ s3duck/
 │   ├── object_admin.py  Metadata, tags, class, versions, integrity
 │   ├── access.py        ACLs, Block Public Access, logging, replication,
 │   │                    retention, presigned POST
-│   └── reports.py       Inventory reports and S3 Select
+│   ├── reports.py       Inventory reports and S3 Select
+│   └── batch.py         S3 Batch Operations over s3control, account ID from STS
 │
 ├── workers/             QObjects that run on a QThread, talking by signal only
 │   ├── navigation.py    NavigationWorker, BucketEnterWorker
@@ -505,17 +517,18 @@ s3duck/
 │   │                    navigation, history, tabs, transfers, quickfind,
 │   │                    bookmarks, watch, usage, credentials, access,
 │   │                    trash, reports, external_edit, two_way,
-│   │                    thumbnails, point_in_time
+│   │                    thumbnails, point_in_time, batch
 │   ├── widgets/         Listing view, charts, breadcrumb, second pane, queue
 │   │                    panel, profile picker, highlighters, click guard
-│   └── dialogs/         Dialogs grouped by area (21 modules, 39 dialogs)
+│   └── dialogs/         Dialogs grouped by area (22 modules, 42 dialogs)
 ├── diagnostics.py       Qt plugin / icon / library report (Tools → Diagnostics)
 ├── utils.py             Shared helpers — Crypto and CredentialStore, Qt thread
 │                        plumbing, ~/.aws parsing, credential expiry, local tree scan
 │
 ├── icons/               24 px toolbar and menu icons — every SVG with a PNG
 │                        twin, for Qt builds that ship no SVG plugin
-├── resources/           App icon (ico/icns/png), screenshots, .desktop file
+├── resources/           App icon (ico/icns/png), .desktop file, and
+│                        screenshots/ (the images in this README)
 ├── DEBIAN/              Debian package metadata (control, postinst, prerm)
 ├── tests/               Three suites: offscreen unit, model e2e, GUI e2e
 │   ├── support.py       Shared fakes, stubs and helpers
@@ -602,6 +615,10 @@ s3duck/
 | `SseCKeyDialog` | ui/dialogs/access.py | The session's customer-provided encryption key |
 | `InventoryDialog` | ui/dialogs/reports.py | Usage and duplicates from the latest S3 Inventory report |
 | `SelectDialog` | ui/dialogs/reports.py | S3 Select over one CSV or JSON object |
+| `BatchJobDialog` | ui/dialogs/batch.py | Describe an S3 Batch Operations job — operation, objects, role, report — and create it waiting for confirmation |
+| `BatchJobsDialog` | ui/dialogs/batch.py | The region's recent batch jobs: run one awaiting confirmation, cancel, re-prioritise, read its failures |
+| `PolicyDialog` | ui/dialogs/batch.py | The trust and permission policy a job's IAM role needs, ready to copy |
+| `BatchOpsMixin` | s3/batch.py | CreateJob, ListJobs, DescribeJob and status/priority updates on the account's s3control endpoint, with the profile's keys, proxy and CA bundle |
 | `QrCodeDialog` | ui/dialogs/presigned.py | A presigned link as a QR code |
 | `PointInTimeDialog` | ui/dialogs/point_in_time.py | Restore a prefix to a moment: plan preview, then the queue |
 | `ThumbnailGrid` | ui/widgets/thumbnails.py | Icon-mode view sharing the listing's model and selection |

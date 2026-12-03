@@ -6,7 +6,9 @@ from PyQt6.QtWidgets import (
     QLineEdit, QPlainTextEdit, QSpinBox, QVBoxLayout,
 )
 from model import CHECKSUM_ALGORITHMS, Model as DataModel
-from ui.constants import DEFAULT_LISTING_LIMIT
+from ui.constants import (
+    DEFAULT_LISTING_LIMIT, DEFAULT_PARALLEL_JOBS, MAX_PARALLEL_JOBS,
+)
 
 
 class TransferSettingsDialog(QDialog):
@@ -20,7 +22,9 @@ class TransferSettingsDialog(QDialog):
                  multipart_chunksize_mb=8, resumable_uploads=True,
                  detect_content_type=True, content_type_overrides=None,
                  listing_limit=DEFAULT_LISTING_LIMIT, auto_retry=True,
-                 upload_rules=None, log_to_file=True):
+                 upload_rules=None, log_to_file=True,
+                 parallel_jobs=DEFAULT_PARALLEL_JOBS,
+                 max_parallel_jobs=MAX_PARALLEL_JOBS):
         super().__init__(parent)
         self.setWindowTitle("Transfer settings")
         self.setMinimumWidth(460)
@@ -28,6 +32,13 @@ class TransferSettingsDialog(QDialog):
         self._concurrency = QSpinBox()
         self._concurrency.setRange(1, max_concurrency)
         self._concurrency.setValue(int(concurrency))
+
+        self._parallel_jobs = QSpinBox()
+        self._parallel_jobs.setRange(1, max_parallel_jobs)
+        self._parallel_jobs.setValue(int(parallel_jobs))
+        self._parallel_jobs.setToolTip(
+            "Queued jobs that touch different keys and folders run side by "
+            "side; jobs that touch the same ones still wait their turn.")
 
         self._parallel_files = QSpinBox()
         self._parallel_files.setRange(1, max_parallel_files)
@@ -120,6 +131,7 @@ class TransferSettingsDialog(QDialog):
         self._type_overrides.setEnabled(self._detect_type.isChecked())
 
         form = QFormLayout()
+        form.addRow(QLabel("Jobs run at once"), self._parallel_jobs)
         form.addRow(QLabel("Files transferred at once"), self._parallel_files)
         form.addRow(QLabel("Connections per file (multipart)"), self._concurrency)
         form.addRow(QLabel("Bandwidth limit (all transfers)"), self._rate_limit)
@@ -140,7 +152,7 @@ class TransferSettingsDialog(QDialog):
         form.addRow(self._notify)
 
         note = QLabel(
-            "Total connections is roughly files × connections-per-file. "
+            "Total connections is roughly jobs × files × connections-per-file. "
             "Storage class and encryption apply to new uploads; existing "
             "objects are unaffected, use \"Change storage class…\" for those. "
             "Without a detected Content-Type an object is stored as "
@@ -171,6 +183,9 @@ class TransferSettingsDialog(QDialog):
 
     def concurrency(self) -> int:
         return self._concurrency.value()
+
+    def parallel_jobs(self) -> int:
+        return self._parallel_jobs.value()
 
     def parallel_files(self) -> int:
         return self._parallel_files.value()

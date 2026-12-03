@@ -61,6 +61,7 @@ from ui.window.navigation import NavigationMixin
 from ui.window.point_in_time import PointInTimeMixin
 from ui.window.quickfind import QuickFindMixin
 from ui.window.reports import ReportsWindowMixin
+from ui.window.batch import BatchOpsWindowMixin
 from ui.window.tabs import TabsMixin
 from ui.window.thumbnails import ThumbnailMixin
 from ui.window.transfers import TransferQueueMixin
@@ -158,6 +159,7 @@ class MainWindow(
     AccessWindowMixin,
     TrashMixin,
     ReportsWindowMixin,
+    BatchOpsWindowMixin,
     ExternalEditMixin,
     TwoWaySyncMixin,
     ThumbnailMixin,
@@ -334,6 +336,10 @@ class MainWindow(
         self._transfer_queue: list = []
         self._queue_next_id = 0
         self._active_entry = None
+        # Every running job by entry id, oldest first; _active_entry, thread
+        # and worker name the newest of them.
+        self._running: dict = {}
+        self._bar_progress: dict = {}
         self._queue_entries: dict = {}
         self._batch_stats = {"done": 0, "cancelled": 0, "error": 0}
         self._pending_restore = []
@@ -813,6 +819,13 @@ class MainWindow(
         self.actSizeExplorer.triggered.connect(lambda: self.open_size_explorer())
         self.actInventory = menu.addAction("Inventory report…")
         self.actInventory.triggered.connect(lambda: self.open_inventory())
+        self.actBatchJob = menu.addAction("Batch operations…")
+        self.actBatchJob.setToolTip(
+            "Tag, restore, re-class or copy every object under a prefix "
+            "inside AWS (S3 Batch Operations)")
+        self.actBatchJob.triggered.connect(lambda: self.open_batch_job())
+        self.actBatchJobs = menu.addAction("Batch jobs…")
+        self.actBatchJobs.triggered.connect(lambda: self.open_batch_jobs())
         self.actThumbnails = menu.addAction("Thumbnail view")
         self.actThumbnails.setCheckable(True)
         self.actThumbnails.toggled.connect(self.set_thumbnail_view)
@@ -1705,6 +1718,7 @@ class MainWindow(
             auto_retry=cur_auto_retry,
             upload_rules=cur_upload_rules,
             log_to_file=cur_log_to_file,
+            parallel_jobs=self.max_parallel_jobs(),
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
@@ -1746,6 +1760,7 @@ class MainWindow(
                 "upload_rules", DataModel.format_upload_rules(rules))
             self.settings.setValue("transfer_concurrency", applied)
             self.settings.setValue("parallel_files", files)
+            self.settings.setValue("parallel_jobs", dlg.parallel_jobs())
             self.settings.setValue(
                 "verify_downloads", "true" if dlg.verify_downloads() else "false")
             self.settings.setValue("rate_limit_kbps", dlg.rate_limit_kbps())
@@ -1760,10 +1775,13 @@ class MainWindow(
             self.settings.setValue(
                 "notify_on_complete", "true" if dlg.notify() else "false")
         self.log(
-            f"Transfer settings: {files} file(s) at once, concurrency {applied}, upload extras "
+            f"Transfer settings: {dlg.parallel_jobs()} job(s) at once, "
+            f"{files} file(s) at once, concurrency {applied}, upload extras "
             f"{extra or '(none)'} (applies to new transfers)"
         )
         self.statusBar().showMessage(f"Transfer concurrency: {applied}", 3000)
+        # A raised job limit applies to what is already waiting.
+        self._schedule_queue()
 
     def on_toolbar_create(self):
         if self.in_bucket_list_mode():
@@ -2082,12 +2100,18 @@ class MainWindow(
         if hasattr(self, "_transfer_queue"):
             self._transfer_queue.clear()
 
-        # Ask any active transfer worker to stop ASAP.
-        try:
-            if self.worker is not None:
-                self.worker.cancel()
-        except Exception:
-            pass
+        # Ask every active transfer worker to stop ASAP.
+        running = list(getattr(self, "_running", {}).values())
+        workers = [e.worker for e in running]
+        if self.worker not in workers:
+            workers.append(self.worker)
+        for worker in workers:
+            if worker is None:
+                continue
+            try:
+                worker.cancel()
+            except Exception:
+                pass
 
         self._closing = True
         self._pending_retries = []
@@ -2119,6 +2143,9 @@ class MainWindow(
         # Navigations superseded before they finished: the window is about to
         # take its children down with it, so these have to be joined too.
         threads.extend(getattr(self, "_nav_orphan_threads", ()))
+        # The other transfers running beside the newest one.
+        threads.extend(e.thread for e in running
+                       if e.thread is not None and e.thread not in threads)
 
         for th in threads:
             if th is None or not self._thread_is_running(th):

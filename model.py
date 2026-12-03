@@ -19,6 +19,7 @@ from s3.common import (  # noqa: F401  (re-exported: model is the front door)
     safe_local_path,
 )
 from s3.access import AccessMixin
+from s3.batch import BatchOpsMixin
 from s3.binding import BindingMixin
 from s3.bucket_admin import BucketAdminMixin
 from s3.copy import CopyMixin
@@ -48,6 +49,7 @@ class Model(
     ObjectAdminMixin,
     AccessMixin,
     ReportsMixin,
+    BatchOpsMixin,
 ):
     # Parallel multipart threads per transfer; user-tunable at runtime via
     # set_transfer_concurrency ("Transfer settings…" in the UI).

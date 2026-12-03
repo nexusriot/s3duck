@@ -7,6 +7,11 @@ __pycache__/
 .idea/
 .vscode/
 .serena/
+# Claude Code's per-user settings (the shared .claude/settings.json is not
+# ignored, so a team-wide one can still be committed)
+.claude/settings.local.json
+# Finder writes one into every folder it opens; the .pkg/.dmg build on macOS
+.DS_Store
 
 # Build output: build_*.sh, `make deb` and `make win` all write here
 build/
@@ -17,11 +22,14 @@ dist/
 /s3duck.spec
 
 # Things the app writes next to the files it handles, in case it is run
-# against this checkout: interrupted transfers (.s3duckpart + .meta sidecar),
-# an exported manifest, and a saved problem report or session log export.
-# The live session log goes to ~/.config/s3duck/, not here.
+# against this checkout: interrupted transfers (.s3duckpart + .meta sidecar,
+# and the sidecar's atomic-write temp), a ZIP download's staging file left by
+# a crash, an exported manifest, and a saved problem report or session log
+# export. The live session log goes to ~/.config/s3duck/, not here.
 *.s3duckpart
 *.s3duckpart.meta
+*.s3duckpart.meta.tmp
+.s3duck-zip-*.tmp
 *-manifest.csv
 s3duck-report.txt
 s3duck-log-*.txt
