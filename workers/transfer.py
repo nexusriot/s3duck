@@ -512,11 +512,22 @@ class Worker(QObject):
                 copied_sources.append((src_key, manifest))
             else:
                 self.progress.emit(f"moving {src_key} -> {dst_key}{where}")
-                self.data_model.copy_object(
-                    src_key, dst_key, dst_bucket=dst_bucket,
-                    log_fn=self.progress.emit,
-                    storage_class=storage_class,
-                    cancel_event=self._cancel_event)
+                try:
+                    self.data_model.copy_object(
+                        src_key, dst_key, dst_bucket=dst_bucket,
+                        log_fn=self.progress.emit,
+                        storage_class=storage_class,
+                        cancel_event=self._cancel_event)
+                except Exception as exc:
+                    if not self._already_moved(exc, dst_key, dst_bucket):
+                        raise
+                    # A resume or retry of a move that was stopped in its
+                    # delete pass: this row was copied and its source removed
+                    # last time. Failing here kept every later row (whose
+                    # source still exists) from ever being finished.
+                    self.progress.emit(
+                        f"{src_key} is already at {dst_key}{where}; skipped")
+                    continue
                 copied_sources.append((src_key, None))
         # Sources are removed only after every copy succeeded, so a failure
         # mid-way never leaves the data deleted-but-not-copied.
@@ -530,6 +541,23 @@ class Worker(QObject):
             else:
                 self.data_model.delete_exact(manifest, log_fn=self.progress.emit,
                                              cancel_event=self._cancel_event)
+
+    def _already_moved(self, exc, dst_key, dst_bucket) -> bool:
+        """
+        Whether a copy refused for a missing source failed because an earlier
+        run of this move already carried it: the source is gone and the
+        destination is there.
+        """
+        response = getattr(exc, "response", None) or {}
+        code = str((response.get("Error") or {}).get("Code") or "")
+        if code not in ("NoSuchKey", "404", "NotFound"):
+            return False
+        try:
+            self.data_model.client.head_object(
+                Bucket=dst_bucket or self.data_model.bucket, Key=dst_key)
+        except Exception:
+            return False
+        return True
 
     def _move_clash(self):
         """
@@ -705,17 +733,33 @@ class Worker(QObject):
     def set_tags(self):
         # job = [(key, is_folder, add_dict, remove_list, replace_bool)]
         changed = 0
+        failures = []
         for index, (key, is_folder, add, remove, replace) in enumerate(
                 self.job):
             if self._cancel_event.is_set():
                 raise TransferCancelled("cancelled")
             for k in self._iter_object_keys(key, is_folder):
-                self.data_model.update_object_tags(
-                    k, add=add, remove=remove, replace=replace)
+                if self._cancel_event.is_set():
+                    raise TransferCancelled("cancelled")
+                try:
+                    self.data_model.update_object_tags(
+                        k, add=add, remove=remove, replace=replace)
+                except TransferCancelled:
+                    raise
+                except Exception as exc:
+                    # One object over the 10-tag limit (or otherwise refused)
+                    # used to abort the job with the folder half-tagged.
+                    failures.append(f"{k}: {exc}")
+                    self.progress.emit(f"could not tag {k}: {exc}")
+                    continue
                 changed += 1
                 self.progress.emit(f"tagged {k}")
             self.item_done.emit(index)
         self.progress.emit(f"tagging done: {changed} object(s)")
+        if failures:
+            self.error.emit(
+                f"{len(failures)} object(s) could not be tagged:\n\n"
+                + "\n".join(failures[:10]))
 
     @job_runner("zip download")
     def zip_download(self):

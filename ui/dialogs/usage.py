@@ -1,6 +1,7 @@
 """What a bucket holds, by category, storage class and estimated cost.
 """
 
+import html as _html
 import threading
 from PyQt6.QtCore import QThread, Qt
 from PyQt6.QtWidgets import (
@@ -197,13 +198,14 @@ class BucketUsageDialog(QDialog):
         self.setLayout(layout)
 
     def _title_html(self, bucket: str, prefix: str) -> str:
+        bucket, prefix = _html.escape(bucket or ""), _html.escape(prefix or "")
         if prefix:
             return f"<b>{bucket}</b><br><span style='color:#666;'>/{prefix}</span>"
         return f"<b>{bucket}</b>"
 
     def set_calculating(self, bucket_name: str, prefix: str = ""):
         self._bucket = bucket_name
-        title = f"<b>{bucket_name}</b>" + (f"<br><span style='color:#666'>/{prefix}</span>" if prefix else "")
+        title = f"<b>{_html.escape(bucket_name)}</b>" + (f"<br><span style='color:#666'>/{_html.escape(prefix)}</span>" if prefix else "")
         self.title.setText(title)
 
         self.total_lbl.setText("Total: <b>Calculating…</b>")
@@ -217,13 +219,13 @@ class BucketUsageDialog(QDialog):
 
     def set_error(self, bucket_name: str, prefix: str, err: Exception):
         self._bucket = bucket_name
-        title = f"<b>{bucket_name}</b>" + (f"<br><span style='color:#666'>/{prefix}</span>" if prefix else "")
+        title = f"<b>{_html.escape(bucket_name)}</b>" + (f"<br><span style='color:#666'>/{_html.escape(prefix)}</span>" if prefix else "")
         self.title.setText(title)
 
         self.total_lbl.setText("Total: <b>n/a</b>")
         for k in ["Documents", "Media", "Other"]:
             self.legend_labels[k].setText(f"{k}: n/a")
-        self.top_groups.setText(f"<b>Top groups</b><br><pre>n/a\n{err}</pre>")
+        self.top_groups.setText(f"<b>Top groups</b><br><pre>n/a\n{_html.escape(str(err))}</pre>")
         self.by_class.setText("<b>Storage classes</b><br><pre>n/a</pre>")
         self.cost.hide()
         self.largest.setText("<b>Largest objects</b><br><pre>n/a</pre>")
@@ -256,7 +258,7 @@ class BucketUsageDialog(QDialog):
                    by_top: dict, count: int = 0, by_class: dict = None,
                    largest=None, cost=None, colder=None):
         self._bucket = bucket_name
-        title = f"<b>{bucket_name}</b>" + (f"<br><span style='color:#666'>/{prefix}</span>" if prefix else "")
+        title = f"<b>{_html.escape(bucket_name)}</b>" + (f"<br><span style='color:#666'>/{_html.escape(prefix)}</span>" if prefix else "")
         self.title.setText(title)
 
         self.total_lbl.setText(
@@ -274,7 +276,7 @@ class BucketUsageDialog(QDialog):
 
         lines = []
         for k, v in (by_top or {}).items():
-            lines.append(f"{k:24s}  {_human_bytes(int(v or 0))}")
+            lines.append(_html.escape(f"{k:24s}  {_human_bytes(int(v or 0))}"))
         if not lines:
             lines = ["(empty)"]
 
@@ -293,7 +295,7 @@ class BucketUsageDialog(QDialog):
         self.cost.setVisible(bool(html))
 
         big_lines = [
-            f"{_human_bytes(int(size or 0)):>10s}  {name}"
+            _html.escape(f"{_human_bytes(int(size or 0)):>10s}  {name}")
             for size, name in (largest or [])
         ] or ["(empty)"]
         self.largest.setText(

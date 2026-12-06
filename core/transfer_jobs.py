@@ -8,6 +8,7 @@ before any worker sees it.
 import os
 import pathlib
 
+from core.local_files import is_transfer_scratch
 from core.naming import _dest_inside_source
 
 
@@ -33,6 +34,11 @@ def _build_upload_job_for_path(path: str, dest_prefix: str) -> list:
             job.append((dir_key, None))
             for filename in filenames:
                 full = os.path.join(dirpath, filename)
+                # A half-finished download's scratch files, and a symlink
+                # whose target is gone: neither can be uploaded, and the
+                # dangling link used to abort the whole folder mid-way.
+                if is_transfer_scratch(filename) or not os.path.exists(full):
+                    continue
                 key = pathlib.Path(
                     os.path.join(dest_prefix, os.path.relpath(full, base_path))
                 ).as_posix()

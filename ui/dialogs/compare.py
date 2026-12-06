@@ -2,7 +2,6 @@
 """
 
 import os
-import re
 import threading
 from PyQt6.QtCore import QThread
 from PyQt6.QtWidgets import (
@@ -14,8 +13,8 @@ from PyQt6.QtWidgets import (
 from core.naming import _human_bytes
 from core.sync_plan import (
     LOCAL_DELETE_FLOOR, LOCAL_DELETE_RATIO, build_compare_plan,
-    build_sync_plan, make_content_check, summarize_compare_plan,
-    summarize_sync_plan,
+    build_sync_plan, make_content_check, split_exclude_text,
+    summarize_compare_plan, summarize_sync_plan,
 )
 from core.two_way import CONFLICT, resolve_conflict
 from model import safe_local_path
@@ -75,7 +74,8 @@ class PaneCompareDialog(DialogDismissMixin, QDialog):
         self._hide_same.toggled.connect(self._render)
 
         self._exclude = QLineEdit()
-        self._exclude.setPlaceholderText("Exclude, e.g.  *.tmp  .git/")
+        self._exclude.setPlaceholderText(
+            'Exclude, e.g.  *.tmp  .git/  "My Documents/"')
 
         self._btn_compare = QPushButton("Compare")
         self._btn_compare.clicked.connect(self._compare)
@@ -377,7 +377,8 @@ class WatchFolderDialog(QDialog):
         self._interval.setCurrentIndex(max(index, 0))
 
         self._exclude = QLineEdit(str(config.get("exclude") or ""))
-        self._exclude.setPlaceholderText("*.tmp  node_modules/  .git/")
+        self._exclude.setPlaceholderText(
+            '*.tmp  node_modules/  "name with spaces/"')
 
         self._delete_extra = QCheckBox("")
         self._delete_extra.setChecked(bool(config.get("delete_extra")))
@@ -634,7 +635,7 @@ class SyncDialog(DialogDismissMixin, QDialog):
         return list(range(len(self._actions)))
 
     def exclude_patterns(self) -> list:
-        return [p for p in re.split(r"[,\s]+", self._exclude.text() or "") if p]
+        return split_exclude_text(self._exclude.text())
 
     def _preview(self):
         if self._thread is not None:

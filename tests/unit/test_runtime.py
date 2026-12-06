@@ -20,7 +20,13 @@ from tests.support import (
     make_main_window, make_model, patch_app_wide,
 )
 from unittest.mock import patch
-from utils import TempWorkspace, pid_is_alive
+from utils import (
+    instance_socket_name,
+    pid_is_alive,
+    restrict_config_dir,
+    TempWorkspace,
+)
+import stat
 
 
 class TempWorkspaceTests(unittest.TestCase):
@@ -717,3 +723,106 @@ class LogFileTests(unittest.TestCase):
 
     def test_tail_of_a_missing_file_is_empty(self):
         self.assertEqual(utils.LogFile(self._path()).tail(), "")
+
+
+class TempSweepTests(unittest.TestCase):
+    """REGRESSION (other people's folders deleted; startup crash): the
+    sweep of a shared temp directory matched by prefix alone, and a number
+    no PID can be raised out of the window's constructor."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+
+    def test_an_impossible_pid_counts_as_alive(self):
+        self.assertTrue(pid_is_alive(99999999999999999999))
+        self.assertTrue(pid_is_alive("99999999999999999999"))
+
+    def test_a_planted_name_does_not_stop_the_sweep(self):
+        os.makedirs(os.path.join(self.root, "s3duck_99999999999999999999_x"))
+        ws = TempWorkspace(root=self.root, pid=1234)
+        self.assertEqual(ws.sweep(), [])
+
+    def test_only_the_exact_session_shape_is_reclaimed(self):
+        victims = ("s3duck_2024_backup", "s3duck_4242_abc",
+                   "s3duck_4242_ABCD1234", "s3duck_4242_abcd1234_more")
+        for name in victims:
+            os.makedirs(os.path.join(self.root, name))
+        ours = os.path.join(self.root, "s3duck_4242_abcd1234")
+        os.makedirs(ours)
+        ws = TempWorkspace(root=self.root, pid=1234)
+        self.assertEqual(ws.sweep(is_alive=lambda pid: False), [ours])
+        for name in victims:
+            self.assertTrue(os.path.isdir(os.path.join(self.root, name)), name)
+
+    def test_what_mkdtemp_really_creates_is_still_reclaimed(self):
+        dead = TempWorkspace(root=self.root, pid=4242)
+        leftover = dead.session_dir
+        ws = TempWorkspace(root=self.root, pid=1234)
+        self.assertEqual(ws.sweep(is_alive=lambda pid: False), [leftover])
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "needs symlinks")
+    def test_a_link_with_our_name_is_not_followed(self):
+        target = os.path.join(self.root, "precious")
+        os.makedirs(target)
+        with open(os.path.join(target, "file"), "w") as handle:
+            handle.write("keep")
+        os.symlink(target, os.path.join(self.root, "s3duck_4242_abcd1234"))
+        ws = TempWorkspace(root=self.root, pid=1234)
+        self.assertEqual(ws.sweep(is_alive=lambda pid: False), [])
+        self.assertTrue(os.path.exists(os.path.join(target, "file")))
+
+
+@unittest.skipUnless(os.name == "posix", "POSIX file modes")
+class PrivateConfigDirTests(unittest.TestCase):
+    """REGRESSION (credentials readable by every local user): the settings
+    file -- the credential key beside the ciphertext, by default -- and the
+    log were created with the umask, 0664 inside 0775 on a stock desktop."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+
+    def _mode(self, path):
+        return stat.S_IMODE(os.lstat(path).st_mode)
+
+    def test_an_open_directory_is_closed(self):
+        path = os.path.join(self.root, "s3duck")
+        os.makedirs(path)
+        os.chmod(path, 0o777)
+        self.assertTrue(restrict_config_dir(path))
+        self.assertEqual(self._mode(path), 0o700)
+
+    def test_a_missing_directory_is_created_private(self):
+        path = os.path.join(self.root, "fresh", "s3duck")
+        self.assertTrue(restrict_config_dir(path))
+        self.assertEqual(self._mode(path), 0o700)
+
+    def test_a_link_is_left_alone(self):
+        target = os.path.join(self.root, "elsewhere")
+        os.makedirs(target)
+        os.chmod(target, 0o755)
+        link = os.path.join(self.root, "s3duck")
+        os.symlink(target, link)
+        self.assertFalse(restrict_config_dir(link))
+        self.assertEqual(self._mode(target), 0o755)
+
+
+@unittest.skipUnless(os.name == "posix", "XDG runtime directory")
+class HandoverSocketTests(unittest.TestCase):
+    """REGRESSION (locations sent to whoever listens first): the hand-over
+    socket was a predictable name in the shared temp directory."""
+
+    def test_the_socket_lives_in_the_private_runtime_directory(self):
+        runtime = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, runtime, ignore_errors=True)
+        with patch.dict(os.environ, {"XDG_RUNTIME_DIR": runtime}):
+            name = instance_socket_name("s3duck-test")
+        self.assertEqual(os.path.dirname(name), runtime)
+
+    def test_without_one_the_bare_name_still_works(self):
+        with patch.dict(os.environ, {"XDG_RUNTIME_DIR": ""}):
+            name = instance_socket_name("s3duck-test")
+        self.assertEqual(os.path.basename(name), name)
+        with patch.dict(os.environ, {"XDG_RUNTIME_DIR": "/nonexistent-dir"}):
+            self.assertEqual(instance_socket_name("s3duck-test"), name)

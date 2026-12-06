@@ -545,6 +545,7 @@ class MainWindow(
         self._queue_panel.history_requested.connect(self.show_transfer_history)
         self._queue_panel.pause_requested.connect(self.pause_entry)
         self._queue_panel.resume_requested.connect(self.resume_entry)
+        self._queue_panel.move_requested.connect(self.move_queued_entry)
         self._queue_panel.pause_all_requested.connect(self.pause_all_transfers)
         self._queue_panel.resume_all_requested.connect(
             self.resume_all_transfers)
@@ -1031,9 +1032,9 @@ class MainWindow(
 
 
 
-    def _listing_context_menu(self, event) -> bool:
+    def _listing_context_menu(self, event, view=None) -> bool:
         """The listing's right-click menu -- see ui/context_menu.py."""
-        return show_listing_menu(self, event)
+        return show_listing_menu(self, event, view)
 
     def _listing_key(self, event) -> bool:
         """Keys typed in the listing. True when handled."""
@@ -1113,7 +1114,7 @@ class MainWindow(
             return self._filter_box_key(event)
         if obj == self.listview or obj is getattr(self, "thumb_grid", None):
             if event.type() == QEvent.Type.ContextMenu:
-                return self._listing_context_menu(event)
+                return self._listing_context_menu(event, obj)
             if event.type() == QEvent.Type.KeyPress:
                 return self._listing_key(event)
         return super().eventFilter(obj, event)
@@ -1247,9 +1248,10 @@ class MainWindow(
         if self._refuse_unsettled_listing():
             return
         job = []
-        folder_path = QFileDialog.getExistingDirectory(self, "Select Folder")
-        if not folder_path:
-            return
+        # The selection is read BEFORE the modal folder picker: a refresh
+        # landing while it is open (a job finishing) rebuilds the listing and
+        # used to shrink a 20-file selection to the one remembered row.
+        picked = []
         for ix in self.listview.selectionModel().selectedIndexes():
             if ix.column() != 0:
                 continue
@@ -1258,14 +1260,21 @@ class MainWindow(
                 continue
             if name == UP_ENTRY_LABEL:
                 continue
-            key = self.data_model.current_folder + name
+            picked.append((self.data_model.current_folder + name, name, t,
+                           primary_item.size))
+        if not picked:
+            return
+        folder_path = QFileDialog.getExistingDirectory(self, "Select Folder")
+        if not folder_path:
+            return
+        for key, name, t, size in picked:
             if t == FSObjectType.FOLDER:
                 # Trailing "/" so size accounting doesn't also match sibling
                 # prefixes sharing the name (e.g. "photo" vs "photo-old").
                 job.append((key + "/", None, None, folder_path))
                 continue
             local_name = os.path.join(folder_path, name)
-            job.append((key, local_name, primary_item.size, folder_path))
+            job.append((key, local_name, size, folder_path))
 
         # Local existence is free to check, so never clobber silently.
         conflicts = {
@@ -1730,7 +1739,14 @@ class MainWindow(
         files = self.data_model.set_parallel_files(dlg.parallel_files())
         self.data_model.verify_downloads = dlg.verify_downloads()
         self.data_model.resumable_uploads = dlg.resumable_uploads()
-        self.data_model.set_rate_limit(dlg.rate_limit_kbps() * 1024)
+        limiter = self.data_model.set_rate_limit(dlg.rate_limit_kbps() * 1024)
+        # Jobs already queued or running hold clones made before this change;
+        # "all transfers" means them too, sharing the one limiter.
+        for entry in (list(getattr(self, "_transfer_queue", []) or [])
+                      + list(self._running_entries())):
+            model = getattr(entry, "source_model", None)
+            if model is not None:
+                model.rate_limiter = limiter
         extra = self.data_model.set_upload_options(
             storage_class=dlg.storage_class(),
             sse=dlg.sse(),
@@ -2539,7 +2555,9 @@ class MainWindow(
         if not ok:
             return
         job = [(key, is_folder, cls) for _n, key, is_folder in items]
-        self.assign_thread_operation("set_storage_class", job, need_refresh=False)
+        # Refreshed: the listed class feeds rename, move, copy and trash,
+        # and a stale STANDARD there silently undid the change on the next one.
+        self.assign_thread_operation("set_storage_class", job, need_refresh=True)
         self.statusBar().showMessage(
             f"Setting storage class to {cls} on {len(job)} target(s)…", 4000
         )

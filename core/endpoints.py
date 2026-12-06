@@ -92,7 +92,12 @@ def build_region_swapped_endpoint(base_endpoint: str,
             # parts: ["s3", "<region>", "amazonaws", "com"] or longer for china/gov (not covered fully)
             if len(parts) >= 4 and parts[0] == "s3" and parts[-2:] == [
                 "amazonaws", "com"]:
-                parts[1] = new_region
+                # s3.dualstack.<region>.amazonaws.com keeps its "dualstack";
+                # replacing it produced s3.<new>.<old>.amazonaws.com.
+                index = 2 if parts[1] == "dualstack" and len(parts) >= 5 else 1
+                if not re.fullmatch(r"[a-z]{2}(-[a-z]+)+-\d+", parts[index]):
+                    return None
+                parts[index] = new_region
                 new_host = ".".join(parts)
             else:
                 return None

@@ -23,7 +23,14 @@ from tests.support import (
     make_main_window, make_model,
 )
 from unittest.mock import patch
-from utils import str_to_bool
+from utils import scan_local_tree, str_to_bool
+import os
+import tempfile
+from core.bulk_rename import bulk_rename_plan
+from core.endpoints import build_region_swapped_endpoint
+from core.local_files import is_transfer_scratch
+from core.point_in_time import plan_point_in_time
+from core.transfer_jobs import _build_upload_job_for_path
 
 
 class StrToBoolTests(unittest.TestCase):
@@ -729,3 +736,58 @@ class LifecycleEditTests(unittest.TestCase):
                       summary)
         self.assertIn("old versions to GLACIER after 30d (beyond the newest 2)",
                       summary)
+
+
+class ScratchFileTests(unittest.TestCase):
+    def test_names(self):
+        self.assertTrue(is_transfer_scratch("big.iso.s3duckpart"))
+        self.assertTrue(is_transfer_scratch("big.iso.s3duckpart.meta"))
+        self.assertFalse(is_transfer_scratch("big.iso"))
+
+    def test_scans_and_folder_uploads_skip_partials_and_dead_links(self):
+        """An interrupted download's sparse partial was synced as a real
+        file, and one dangling symlink aborted a whole folder upload."""
+        root = tempfile.mkdtemp()
+        for name in ("a.txt", "b.iso.s3duckpart", "b.iso.s3duckpart.meta"):
+            with open(os.path.join(root, name), "w") as handle:
+                handle.write("x")
+        if hasattr(os, "symlink"):
+            os.symlink(os.path.join(root, "missing"),
+                       os.path.join(root, "dead"))
+        self.assertEqual(set(scan_local_tree(root)), {"a.txt"})
+        files = {os.path.basename(p) for _k, p in
+                 _build_upload_job_for_path(root, "") if p}
+        self.assertEqual(files, {"a.txt"})
+
+
+class CoreValueTests(unittest.TestCase):
+    def test_epoch_keeps_the_offset_with_a_fraction(self):
+        self.assertEqual(_to_epoch("2026-02-08 18:59:33.500000+00:00"),
+                         _to_epoch("2026-02-08 18:59:33+00:00"))
+
+    def test_dualstack_region_swap(self):
+        self.assertEqual(
+            build_region_swapped_endpoint(
+                "https://s3.dualstack.eu-west-1.amazonaws.com", "eu-north-1"),
+            "https://s3.dualstack.eu-north-1.amazonaws.com")
+
+    def test_marker_wins_a_tie_with_a_version(self):
+        def t(h):
+            return datetime(2026, 1, 1, h, tzinfo=timezone.utc)
+        versions = [
+            {"key": "k", "version_id": "v2", "last_modified": t(15),
+             "is_latest": True, "is_delete_marker": False},
+            {"key": "k", "version_id": "v1", "last_modified": t(14),
+             "is_latest": False, "is_delete_marker": False},
+            {"key": "k", "version_id": "dm", "last_modified": t(14),
+             "is_latest": False, "is_delete_marker": True},
+        ]
+        plan = plan_point_in_time(
+            versions, datetime(2026, 1, 1, 14, 30, tzinfo=timezone.utc))
+        self.assertNotIn("v1", repr(plan))
+
+    def test_bulk_rename_leaves_unmatched_spaced_names_alone(self):
+        plan, problems = bulk_rename_plan(
+            [(" report.txt", False), ("a.txt", False), ("a.txt ", False)],
+            find="zzz", replace="")
+        self.assertEqual(plan, [])

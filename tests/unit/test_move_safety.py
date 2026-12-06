@@ -8,6 +8,7 @@ from unittest.mock import Mock
 from model import DeleteRefused, ReadOnlyError, TransferCancelled
 from tests.support import _ensure_qapp, make_model
 from workers.transfer import Worker
+from core.locations import build_profile_copy_job, move_overlap, same_store
 
 
 class ExactDeleteTests(unittest.TestCase):
@@ -78,3 +79,62 @@ class MoveManifestTests(unittest.TestCase):
         self.assertEqual(model.copy_prefix_to_model("source/", target, "target/"),
                          ["source/"])
         target.create_folder.assert_called_once_with("target/", log_fn=None)
+
+
+class AliasProfileMoveTests(unittest.TestCase):
+    """REGRESSION (data loss): two profiles on one bucket of one account --
+    an alias with the same keys, or the window switched to the profile the
+    pane shows -- made "move data/ into data/" copy into data/data/ and then
+    delete data/, copies included."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._app = _ensure_qapp()
+
+    def test_overlap_rules(self):
+        self.assertEqual(move_overlap([("data/", "data/data/", True)]),
+                         ("data/", "data/data/"))
+        self.assertEqual(move_overlap([("a.txt", "a.txt", False)]),
+                         ("a.txt", "a.txt"))
+        self.assertEqual(move_overlap([("data/data/", "data/", True)]),
+                         ("data/data/", "data/"))
+        self.assertIsNone(move_overlap([("a/", "b/a/", True),
+                                        ("x.txt", "b/x.txt", False)]))
+
+    def test_same_store(self):
+        a = make_model(bucket="b")
+        b = make_model(bucket="b")
+        self.assertTrue(same_store(a, b))
+        self.assertFalse(same_store(a, make_model(bucket="other")))
+        self.assertFalse(same_store(a, make_model(bucket="b", access_key="AK2")))
+        self.assertFalse(same_store(
+            a, make_model(bucket="b", endpoint_url="http://minio:9000")))
+
+    def _worker(self, src, dst, job):
+        calls = []
+        src.copy_to_model = lambda *a, **kw: calls.append(("copy",) + a[:1])
+        def copy_prefix(key, *_args, **_kwargs):
+            calls.append(("copy", key))
+            return [key + "copied.txt"]
+        src.copy_prefix_to_model = copy_prefix
+        src.delete = lambda key, **kw: calls.append(("delete", key))
+        src.delete_exact = lambda keys, **kw: [src.delete(key) for key in keys]
+        worker = Worker(src, job, dest_model=dst)
+        errors = []
+        worker.error.connect(errors.append)
+        worker.move_to_profile()
+        return calls, errors
+
+    def test_an_overlapping_move_on_one_store_writes_nothing(self):
+        job = build_profile_copy_job([("data", "data/", True)], "data/")
+        calls, errors = self._worker(make_model(bucket="b"),
+                                     make_model(bucket="b"), job)
+        self.assertEqual(calls, [])
+        self.assertIn("overlaps", errors[0])
+
+    def test_the_same_keys_in_another_bucket_move_normally(self):
+        job = build_profile_copy_job([("data", "data/", True)], "data/")
+        calls, errors = self._worker(make_model(bucket="b"),
+                                     make_model(bucket="other"), job)
+        self.assertEqual(errors, [])
+        self.assertEqual(calls, [("copy", "data/"), ("delete", "data/copied.txt")])

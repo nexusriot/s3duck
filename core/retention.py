@@ -68,6 +68,9 @@ def assess_retention_change(current_mode, current_until, new_mode, new_until,
             return ("COMPLIANCE retention cannot be shortened, by anyone, "
                     "before it expires.", False, True)
     elif active and current_mode == GOVERNANCE:
-        if new_mode == GOVERNANCE and new_until < current_until:
+        # Shortening a governance lock needs the bypass whatever mode it is
+        # being replaced with; a COMPLIANCE lock that ends sooner shortens it
+        # too, and was sent without the header and refused.
+        if new_until < current_until:
             needs_bypass = True
     return "", needs_bypass, new_mode == COMPLIANCE

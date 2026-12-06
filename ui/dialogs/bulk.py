@@ -1,7 +1,6 @@
 """Operations over a whole selection: rename and retag.
 """
 
-import re
 from PyQt6.QtWidgets import (
     QAbstractItemView, QCheckBox, QDialog, QDialogButtonBox, QFormLayout,
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPushButton,
@@ -231,8 +230,9 @@ class BulkTagsDialog(QDialog):
         return out
 
     def tags_to_remove(self) -> list:
-        return [k for k in re.split(r"[,\s]+", self._remove_keys.text() or "")
-                if k]
+        # Commas only: a tag key may contain spaces ("Cost Center").
+        return [k.strip() for k in (self._remove_keys.text() or "").split(",")
+                if k.strip()]
 
     def replace_all(self) -> bool:
         return self._replace.isChecked()

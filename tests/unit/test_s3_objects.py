@@ -14,6 +14,7 @@ from tests.support import (
     make_model,
 )
 from utils import CredentialError, Crypto
+from unittest.mock import MagicMock, patch
 
 
 class ParseRestoreStatusTests(unittest.TestCase):
@@ -1376,3 +1377,132 @@ class PurgeWithoutMultiDeleteTests(unittest.TestCase):
             self._model(client).delete_bucket_recursive("bkt")
         self.assertEqual(client.calls_of("delete_object"), [])
         self.assertEqual(client.calls_of("delete_bucket"), [])
+
+
+class BucketLoggingKeepsItsDocumentTests(unittest.TestCase):
+    """REGRESSION (grants deleted by editing a prefix): the logging document
+    was rebuilt from the dialog's two fields, dropping the TargetGrants and
+    TargetObjectKeyFormat it already had."""
+
+    class _Client(FakeS3Client):
+        def __init__(self, stored):
+            super().__init__()
+            self.stored, self.written = stored, None
+
+        def get_bucket_logging(self, **_kw):
+            return dict(self.stored)
+
+        def put_bucket_logging(self, **kw):
+            self.written = kw["BucketLoggingStatus"]
+
+    GRANTS = [{"Grantee": {"Type": "CanonicalUser", "ID": "abc"},
+               "Permission": "READ"}]
+    FORMAT = {"PartitionedPrefix": {"PartitionDateSource": "EventTime"}}
+
+    def _model(self, stored):
+        m = make_model(bucket="bkt")
+        m._client = self._Client(stored)
+        return m
+
+    def test_changing_the_prefix_keeps_grants_and_key_format(self):
+        m = self._model({"LoggingEnabled": {
+            "TargetBucket": "logs", "TargetPrefix": "old/",
+            "TargetGrants": self.GRANTS,
+            "TargetObjectKeyFormat": self.FORMAT}})
+        m.put_bucket_logging("logs", "new/")
+        self.assertEqual(m._client.written, {"LoggingEnabled": {
+            "TargetBucket": "logs", "TargetPrefix": "new/",
+            "TargetGrants": self.GRANTS,
+            "TargetObjectKeyFormat": self.FORMAT}})
+
+    def test_turning_logging_on_from_nothing_writes_the_two_fields(self):
+        m = self._model({})
+        m.put_bucket_logging("logs", "p/")
+        self.assertEqual(m._client.written, {"LoggingEnabled": {
+            "TargetBucket": "logs", "TargetPrefix": "p/"}})
+
+    def test_turning_it_off_still_writes_an_empty_status(self):
+        m = self._model({"LoggingEnabled": {"TargetBucket": "logs"}})
+        m.put_bucket_logging("")
+        self.assertEqual(m._client.written, {})
+
+
+def _copy_error(code, op="CopyObject"):
+    return botocore.exceptions.ClientError(
+        {"Error": {"Code": code, "Message": code},
+         "ResponseMetadata": {"HTTPStatusCode": 400}}, op)
+
+
+class VersionRestoreTests(unittest.TestCase):
+    def setUp(self):
+        self.m = make_model(bucket="b")
+        self.c = MagicMock()
+        self.m._client = self.c
+
+    def test_restore_keeps_the_versions_storage_class(self):
+        """Make current on an IA version used to land it in STANDARD."""
+        self.c.head_object.return_value = {
+            "StorageClass": "STANDARD_IA", "ContentLength": 10}
+        self.m.make_version_current("k", "v1")
+        kwargs = self.c.copy_object.call_args.kwargs
+        self.assertEqual(kwargs["StorageClass"], "STANDARD_IA")
+        self.assertEqual(kwargs["CopySource"]["VersionId"], "v1")
+
+    def test_standard_version_names_no_class(self):
+        self.c.head_object.return_value = {"ContentLength": 10}
+        self.m.make_version_current("k", "v1")
+        self.assertNotIn("StorageClass", self.c.copy_object.call_args.kwargs)
+
+    def test_oversized_version_is_restored_in_parts_pinned_to_it(self):
+        """A version over 5 GiB failed outright; it must be copied in parts
+        from that version, not from whatever is current."""
+        size = self.m.MAX_SINGLE_COPY_BYTES + 1
+        head = {"ContentLength": size, "VersionId": "v1", "ETag": '"e"',
+                "StorageClass": "STANDARD_IA"}
+        self.c.head_object.return_value = head
+        code = sorted(self.m.COPY_TOO_LARGE_CODES)[0]
+        self.c.copy_object.side_effect = _copy_error(code)
+        self.c.get_object_tagging.return_value = {
+            "TagSet": [{"Key": "a", "Value": "1"}]}
+        with patch.object(type(self.m), "_copy_multipart") as multipart:
+            self.m.make_version_current("k", "v1")
+        args, kwargs = multipart.call_args
+        self.assertEqual(args[:2], ("k", "k"))
+        self.assertIs(kwargs["source_head"], head)
+        self.assertEqual(kwargs["create_args"]["StorageClass"], "STANDARD_IA")
+        self.assertEqual(kwargs["create_args"]["Tagging"], "a=1")
+        self.assertEqual(
+            self.c.get_object_tagging.call_args.kwargs.get("VersionId"), "v1")
+
+
+class MetadataRewriteTests(unittest.TestCase):
+    def test_retype_keeps_language_expires_and_redirect(self):
+        """A REPLACE copy dropped Content-Language, Expires and the website
+        redirect of every object "Fix Content-Type" touched."""
+        m = make_model(bucket="b")
+        c = MagicMock()
+        m._client = c
+        c.head_object.return_value = {
+            "ContentType": "text/plain", "ContentLanguage": "de",
+            "Expires": "Thu, 01 Jan 2027 00:00:00 GMT",
+            "WebsiteRedirectLocation": "/new.html", "Metadata": {},
+        }
+        changed, ctype = m.retype_object("page.html")
+        self.assertTrue(changed)
+        kwargs = c.copy_object.call_args.kwargs
+        self.assertEqual(kwargs["ContentType"], ctype)
+        self.assertEqual(kwargs["ContentLanguage"], "de")
+        self.assertEqual(kwargs["Expires"], "Thu, 01 Jan 2027 00:00:00 GMT")
+        self.assertEqual(kwargs["WebsiteRedirectLocation"], "/new.html")
+
+
+class WebsiteTests(unittest.TestCase):
+    def test_error_document_without_index_is_refused_not_deleted(self):
+        """Clearing the index field deleted the whole configuration,
+        routing rules included, and reported "Saved."."""
+        m = make_model(bucket="b")
+        c = MagicMock()
+        m._client = c
+        with self.assertRaises(ValueError):
+            m.put_bucket_website(index="", error="404.html", redirect="")
+        c.delete_bucket_website.assert_not_called()

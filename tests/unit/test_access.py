@@ -628,5 +628,106 @@ class WindowAccessTests(unittest.TestCase):
         self.assertIn("BucketOwnerEnforced", text)
 
 
+class AccessControlEdgeTests(unittest.TestCase):
+    """Upload forms, presigned links and Select under read-only and SSE-C,
+    DSSE-KMS ETags, policy templates, and retention date comparisons."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._app = _ensure_qapp()
+
+    def test_a_read_only_profile_cannot_mint_an_upload_form(self):
+        model = make_model(endpoint_url="http://localhost:9000", bucket="b",
+                           use_path=True, read_only=True)
+        with self.assertRaises(Exception) as caught:
+            model.presigned_post("in/", 600, any_key_under_prefix=True)
+        self.assertIn("read-only", str(caught.exception).lower())
+
+    def test_no_link_is_minted_while_an_sse_c_key_is_set(self):
+        model = make_model(endpoint_url="http://localhost:9000", bucket="b",
+                           use_path=True)
+        model.set_sse_c_key(bytes(32))
+        for mint in (lambda: model.presigned_get_url("k", 60),
+                     lambda: model.presigned_put_url("k", 60),
+                     lambda: model.presigned_post("k", 60)):
+            with self.assertRaises(ValueError) as caught:
+                mint()
+            self.assertIn("SSE-C", str(caught.exception))
+        model.set_sse_c_key(b"")
+        self.assertIn("X-Amz-Signature", model.presigned_get_url("k", 60))
+
+    def test_select_carries_the_customer_key(self):
+        model = make_model(endpoint_url="http://localhost:9", bucket="b",
+                           use_path=True)
+        model.set_sse_c_key(bytes(32))
+        seen = {}
+
+        def before_send(request, **_kw):
+            seen.update(request.headers)
+            raise RuntimeError("sent")
+
+        model.client.meta.events.register("before-send.s3", before_send)
+        with self.assertRaises(RuntimeError):
+            model.select_object("t.csv", "SELECT 1")
+        self.assertIn("x-amz-server-side-encryption-customer-key",
+                      {k.lower() for k in seen})
+
+    def test_a_dsse_kms_etag_is_not_compared(self):
+        model = make_model(bucket="b")
+        logged = []
+        self.assertTrue(model.verify_download(
+            __file__, "0" * 32, head={"ServerSideEncryption": "aws:kms:dsse"},
+            log_fn=logged.append))
+        self.assertIn("SSE-KMS", logged[-1])
+
+    def test_templates_for_different_prefixes_do_not_replace_each_other(self):
+        first = build_template("allow_account", "bkt", prefix="reports/",
+                               account_id="123456789012")
+        second = build_template("allow_account", "bkt", prefix="invoices/",
+                                account_id="123456789012")
+        merged = json.loads(merge_statements(merge_statements("", first), second))
+        resources = [str(st.get("Resource")) for st in merged["Statement"]]
+        self.assertTrue(any("reports/" in r for r in resources), resources)
+        self.assertTrue(any("invoices/" in r for r in resources), resources)
+        a = build_template("public_read", "bkt", prefix="a-b/")[0]["Sid"]
+        b = build_template("public_read", "bkt", prefix="ab/")[0]["Sid"]
+        self.assertNotEqual(a, b)
+        again = merge_statements(merge_statements("", first), first)
+        self.assertEqual(len(json.loads(again)["Statement"]), 2,
+                         "re-inserting the same template stacked a copy")
+
+    def test_a_bypass_no_longer_needed_is_not_sent(self):
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        state = {"mode": "GOVERNANCE",
+                 "retain_until_dt": now + timedelta(days=30)}
+        dlg = RetentionDialog(None, "k", state, now=now)
+        dlg.until.setDateTime(dlg.until.dateTime().addDays(-20))
+        dlg.bypass.setChecked(True)
+        self.assertTrue(dlg.chosen()[2])
+        dlg.until.setDateTime(dlg.until.dateTime().addDays(40))
+        self.assertTrue(dlg.bypass.isHidden())
+        self.assertFalse(dlg.chosen()[2], "a hidden bypass was still sent")
+
+    def test_an_unchanged_date_with_fractions_is_not_a_shortening(self):
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        current = datetime(2026, 2, 1, 0, 0, 7, 500000, tzinfo=timezone.utc)
+        same = current.replace(microsecond=0)
+        self.assertEqual(assess_retention_change("COMPLIANCE", current,
+                                                 "COMPLIANCE", same, now=now),
+                         ("", False, True))
+        self.assertEqual(assess_retention_change("GOVERNANCE", current,
+                                                 "GOVERNANCE", same, now=now),
+                         ("", False, False))
+
+    def test_curl_fields_are_literal(self):
+        curl = post_form_curl({"url": "https://h/", "fields": {
+            "key": "<notes.txt", "Content-Type": "a;type=x"}})
+        self.assertIn("--form-string 'key=<notes.txt'", curl)
+        self.assertIn("--form-string 'Content-Type=a;type=x'", curl)
+        self.assertNotIn("-F 'key=", curl)
+        self.assertIn("-F file=@/path/to/file ", curl)
+
+
+
 if __name__ == "__main__":
     unittest.main()

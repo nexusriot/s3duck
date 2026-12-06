@@ -646,7 +646,13 @@ bucket is a probe rather than a constructor argument.
                     self.endpoint_url = candidate_endpoint
                     self.region_name = region_hint
                     self._client = None
+                    # enter_bucket resets navigation; a rebind is not a
+                    # navigation, so the caller keeps the folder it was in.
+                    folder = getattr(self, "current_folder", "")
+                    prev = getattr(self, "prev_folder", "")
                     self.enter_bucket(bucket)   # validates + commits new state
+                    self.current_folder = folder
+                    self.prev_folder = prev
                     return                      # ← success
                 except Exception as rexc:
                     if log_fn:

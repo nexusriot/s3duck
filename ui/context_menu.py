@@ -96,7 +96,7 @@ def _bucket_list_menu(window, builder, ixs, entry, writable, position) -> bool:
                 window.new_bucket)
     # Delete and empty only make sense on an actual bucket row.
     if ixs and entry and getattr(entry, "t", None) == FSObjectType.BUCKET:
-        builder.add("tab-new", "folder_24px.svg", "Open in new tab (Ctrl+T)",
+        builder.add("tab-new", "folder_24px.svg", "Open in new tab",
                     window.open_selection_in_new_tab, mutates=False)
         builder.add("edit-clear", "delete_24px.svg", "Empty bucket…",
                     window.empty_bucket_ui)
@@ -148,7 +148,7 @@ def _listing_menu(window, builder, ixs, entry, raw_name, upload_path, key,
         is_file = entry and getattr(entry, "t", None) == FSObjectType.FILE
         if is_folder:
             builder.add("tab-new", "folder_24px.svg",
-                        "Open in new tab (Ctrl+T)",
+                        "Open in new tab",
                         window.open_selection_in_new_tab, mutates=False)
             builder.add("document-revert", "refresh_24px.svg",
                         "Restore folder to a point in time…",
@@ -235,7 +235,7 @@ def _listing_menu(window, builder, ixs, entry, raw_name, upload_path, key,
     return builder.run(position)
 
 
-def clicked_index(window, event):
+def clicked_index(window, event, view=None):
     """
     The row the menu was opened on: under the pointer for a mouse click,
     the current row for the keyboard's menu key.
@@ -244,7 +244,10 @@ def clicked_index(window, event):
     row instead. With a.pdf and b.png selected, right-click on b.png ->
     "Make public + copy URL" made a.pdf public, with no confirmation.
     """
-    view = window.listview
+    # The view the click landed on: the thumbnail grid shares the listing's
+    # model, but mapping a grid pixel through the hidden tree picked
+    # whatever row happened to sit at that height there.
+    view = view if view is not None else window.listview
     if event.reason() == QContextMenuEvent.Reason.Mouse:
         index = view.indexAt(view.viewport().mapFromGlobal(event.globalPos()))
     else:
@@ -252,7 +255,7 @@ def clicked_index(window, event):
     return index if index.isValid() else None
 
 
-def show_listing_menu(window, event) -> bool:
+def show_listing_menu(window, event, view=None) -> bool:
     """Build, show and dispatch the listing's context menu."""
     # The rows resolve under the current prefix; while a listing is in
     # flight they belong to the folder being left.
@@ -261,7 +264,7 @@ def show_listing_menu(window, event) -> bool:
     # The selection drives the entries that act on many objects; the row
     # that was clicked drives the ones that act on one.
     ixs = window.listview.selectedIndexes()
-    target = clicked_index(window, event)
+    target = clicked_index(window, event, view)
     # Row-primary rather than the raw clicked column.
     entry, raw_name, raw_key = window.name_by_first_ix(
         [target] if target is not None else [])

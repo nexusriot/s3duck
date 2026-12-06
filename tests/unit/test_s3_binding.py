@@ -461,9 +461,10 @@ class OffRegionBucketTests(unittest.TestCase):
         self.assertEqual(_credential_region(m.presigned_get_url("k")),
                          "eu-west-1")
 
-    def test_a_rewrite_that_names_no_region_is_not_probed(self):
-        """The rewrite of a dualstack host is s3.eu-west-1.us-east-1…, which
-        is no endpoint at all; probing it was a DNS failure per bucket."""
+    def test_a_dualstack_rewrite_keeps_dualstack(self):
+        """The rewrite of a dualstack host used to be s3.eu-west-1.us-east-1…,
+        which is no endpoint at all; it is now s3.dualstack.eu-west-1…, the
+        bucket's real dualstack endpoint, and that is what gets probed."""
         m = make_model()
         probed = []
         m._bucket_region = lambda *_a, **_k: "eu-west-1"
@@ -472,7 +473,10 @@ class OffRegionBucketTests(unittest.TestCase):
         endpoint = "https://s3.dualstack.us-east-1.amazonaws.com"
         binding = (object(), endpoint, "us-east-1", False)
         self.assertIs(m._settle_bucket_region("eu-bucket", binding), binding)
-        self.assertEqual(probed, [endpoint])
+        self.assertEqual(probed[0],
+                         "https://s3.dualstack.eu-west-1.amazonaws.com")
+        self.assertNotIn("https://s3.eu-west-1.us-east-1.amazonaws.com",
+                         probed)
 
     def test_a_bucket_in_the_profiles_region_costs_nothing_extra(self):
         self.m.enter_bucket("us-bucket")

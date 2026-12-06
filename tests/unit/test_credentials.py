@@ -26,7 +26,13 @@ from s3duck import (
     selected_row_index,
 )
 from tests.support import (
-    PROJECT_ROOT, _StubModel, _ensure_qapp, make_main_window, patch_app_wide,
+    _ensure_qapp,
+    _StubModel,
+    _StubWindowCase,
+    make_main_window,
+    make_model,
+    patch_app_wide,
+    PROJECT_ROOT,
 )
 from unittest.mock import patch
 from utils import (
@@ -1502,3 +1508,133 @@ class CredentialWriteFailureTests(unittest.TestCase):
             dlg.import_from_aws()
         self.assertEqual(dlg.credentialProcessEdit.text(), "")
         self.assertEqual(dlg.accessKeyEdit.text(), "AK")
+
+
+class ImportedBundleCommandsTests(unittest.TestCase):
+    """REGRESSION (command execution): a profile bundle is another person's
+    file, and its credential_process was imported verbatim. Run then
+    executed it unasked whenever the profile had no keys or claimed they had
+    expired -- both of which the bundle's author also sets."""
+
+    COMMAND = "/bin/sh -c 'id > /tmp/owned'"
+
+    @classmethod
+    def setUpClass(cls):
+        cls._app = _ensure_qapp()
+
+    def _import(self, entries, keep):
+        win = s3duck.Profiles()
+        win.settings = QSettings("s3duck-tests-import", "s3duck-tests-import")
+        win.settings.clear()
+        self.addCleanup(win.settings.clear)
+        self.addCleanup(win.close)
+        win.items = []
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        path = os.path.join(tmp, "bundle.json")
+        with open(path, "wb") as handle:
+            handle.write(export_profile_bundle(entries, "pw"))
+        asked = []
+
+        def confirm(commands):
+            asked.append(list(commands))
+            return keep
+
+        crypto = Crypto(Crypto.generate_key())
+        with patch.object(s3duck.QFileDialog, "getOpenFileName",
+                          return_value=(path, "")), \
+                patch.object(win, "_ask_passphrase", return_value="pw"), \
+                patch.object(win, "_crypto_or_warn", return_value=crypto), \
+                patch.object(win, "save_settings"), \
+                patch.object(win, "_confirm_imported_commands", confirm), \
+                patch.object(QMessageBox, "information"), \
+                patch.object(QMessageBox, "warning"):
+            win.onImport()
+        return win, asked
+
+    def _entry(self, name, command=""):
+        return {"name": name, "url": "https://s3.example.com",
+                "access_key": "", "secret_key": "",
+                "credential_process": command}
+
+    def test_a_declined_command_is_not_imported(self):
+        win, asked = self._import([self._entry("prod", self.COMMAND)], False)
+        self.assertEqual(asked, [[("prod", self.COMMAND)]])
+        self.assertEqual([i.name for i in win.items], ["prod"])
+        self.assertEqual(win.items[0].credential_process, "")
+
+    def test_an_accepted_command_is_kept(self):
+        win, _asked = self._import([self._entry("prod", self.COMMAND)], True)
+        self.assertEqual(win.items[0].credential_process, self.COMMAND)
+
+    def test_a_bundle_without_commands_asks_nothing(self):
+        win, asked = self._import([self._entry("plain")], False)
+        self.assertEqual(asked, [])
+        self.assertEqual(len(win.items), 1)
+
+    def test_the_question_defaults_to_no_and_shows_plain_text(self):
+        win = s3duck.Profiles()
+        self.addCleanup(win.close)
+        seen = {}
+
+        def fake_exec(box):
+            seen["default"] = box.standardButton(box.defaultButton())
+            seen["format"] = box.textFormat()
+            seen["text"] = box.text()
+            return QMessageBox.StandardButton.No
+
+        with patch.object(QMessageBox, "exec", fake_exec):
+            kept = win._confirm_imported_commands(
+                [("prod", "<b>" + self.COMMAND)])
+        self.assertFalse(kept)
+        self.assertEqual(seen["default"], QMessageBox.StandardButton.No)
+        self.assertEqual(seen["format"].name, "PlainText")
+        self.assertIn(self.COMMAND, seen["text"])
+
+    def test_an_imported_name_cannot_carry_a_settings_separator(self):
+        win, _asked = self._import([self._entry("team/prod")], False)
+        self.assertEqual([i.name for i in win.items], ["team_prod"])
+
+
+class RefreshedCredentialsReachQueuedJobsTests(_StubWindowCase):
+    """REGRESSION (a retry that could only fail): each queued job holds a
+    model cloned when it was queued, and a credential refresh changed only
+    the window's. The retry of a job that died on ExpiredToken ran with the
+    expired token."""
+
+    MINTED = {"access_key": "NEW-AK", "secret_key": "NEW-SK",
+              "session_token": "NEW-TOKEN", "expires": ""}
+
+    def _refresh(self, win):
+        with patch.object(type(win), "_mint_credentials",
+                          lambda _s: dict(self.MINTED)), \
+                patch.object(type(win), "_persist_refreshed_credentials",
+                             lambda _s, _m: None):
+            self.assertTrue(win.refresh_credentials())
+
+    def test_a_failed_job_is_retried_with_the_new_keys(self):
+        win = self._window()
+        started = []
+        with patch.object(main_window.MainWindow, "_start_transfer",
+                          lambda _s, e: started.append(e)):
+            entry = win.assign_thread_operation(
+                "delete", ["a"], need_refresh=False)
+            entry.status = "error"
+            self._refresh(win)
+            win._on_queue_retry_requested(entry.entry_id)
+        model = win._worker_model_for(started[-1])
+        self.assertEqual((model.access_key, model.secret_key,
+                          model.session_token),
+                         ("NEW-AK", "NEW-SK", "NEW-TOKEN"))
+
+    def test_another_profiles_model_is_left_alone(self):
+        win = self._window()
+        other = make_model(access_key="OTHER-AK", secret_key="OTHER-SK")
+        with patch.object(main_window.MainWindow, "_start_transfer",
+                          lambda _s, e: None):
+            entry = win.assign_thread_operation(
+                "delete", ["a"], need_refresh=False)
+            entry.dest_model = other
+            self._refresh(win)
+        self.assertEqual(other.access_key, "OTHER-AK")
+        self.assertEqual(entry.source_model.access_key, "NEW-AK")

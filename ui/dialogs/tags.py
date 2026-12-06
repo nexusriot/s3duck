@@ -184,6 +184,12 @@ class MetadataDialog(QDialog):
             return
         QApplication.restoreOverrideCursor()
         self._storage_class = meta.get("storage_class") or "STANDARD"
+        # Headers the dialog does not show, carried through the REPLACE copy.
+        self._hidden_headers = {
+            "content_language": meta.get("content_language") or None,
+            "expires": meta.get("expires") or None,
+            "website_redirect": meta.get("website_redirect") or None,
+        }
         self._content_type.setText(meta.get("content_type", ""))
         self._cache_control.setText(meta.get("cache_control", ""))
         self._content_disposition.setText(meta.get("content_disposition", ""))
@@ -210,6 +216,7 @@ class MetadataDialog(QDialog):
                 content_encoding=self._content_encoding.text().strip(),
                 metadata=metadata,
                 storage_class=self._storage_class,
+                **getattr(self, "_hidden_headers", {}),
             )
         except Exception as exc:
             QApplication.restoreOverrideCursor()

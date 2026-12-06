@@ -18,6 +18,7 @@ from tests.support import _ensure_qapp, make_model
 from ui.dialogs.presigned import QR_BORDER, QrCodeDialog, qr_image, qr_level_for
 from ui.dialogs.reports import InventoryDialog, SelectDialog, select_format
 from unittest.mock import patch
+from s3.reports import trim_partial_utf8
 
 SCHEMA = "Bucket, Key, Size, LastModifiedDate, ETag, StorageClass"
 
@@ -301,6 +302,39 @@ class ReportDialogTests(unittest.TestCase):
             self.assertFalse(dlg.load("reports", "m.json"))
         warn.assert_called_once()
         self.assertFalse(dlg.load("", ""))
+
+
+class SelectTruncationTests(unittest.TestCase):
+
+    def test_a_cut_character_is_dropped_not_replaced(self):
+        data = "aé€".encode()
+        self.assertEqual(trim_partial_utf8(data[:2]), b"a")
+        self.assertEqual(trim_partial_utf8(data[:5]), "aé".encode())
+        self.assertEqual(trim_partial_utf8(data), data)
+        self.assertEqual(trim_partial_utf8(b"\xffabc"), b"\xffabc")
+
+    def test_the_stream_is_closed_when_the_cap_is_hit(self):
+        closed = []
+
+        class _Stream:
+            def __iter__(self):
+                yield {"Records": {"Payload": "é".encode() * 10}}
+                yield {"Records": {"Payload": b"more"}}
+
+            def close(self):
+                closed.append(True)
+
+        class _Client:
+            def select_object_content(self, **_kw):
+                return {"Payload": _Stream()}
+
+        model = make_model(bucket="b")
+        model._client = _Client()
+        result = model.select_object("t.csv", "S", max_bytes=5)
+        self.assertTrue(result["truncated"])
+        self.assertEqual(result["text"], "éé")
+        self.assertEqual(closed, [True])
+
 
 
 if __name__ == "__main__":

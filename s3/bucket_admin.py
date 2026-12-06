@@ -393,6 +393,13 @@ class BucketAdminMixin:
         index = str(index or "").strip()
         error = str(error or "").strip()
         redirect = str(redirect or "").strip()
+        if not index and not redirect and error:
+            # An error document needs an index document beside it; deleting
+            # the whole configuration (routing rules included) because the
+            # index field was cleared is not what the user asked for.
+            raise ValueError(
+                "An index document is required (or a redirect); clear every "
+                "field to turn website hosting off.")
         if not index and not redirect:
             self.client.delete_bucket_website(Bucket=self.bucket)
             if log_fn:

@@ -8,7 +8,7 @@ import json
 import mimetypes
 import os
 import threading
-from core.errors import ObjectExists, TransferCancelled
+from core.errors import ObjectExists, TransferCancelled, is_transient_error
 from s3.common import (
     BUILTIN_CONTENT_TYPES, CHECKSUM_ALGORITHMS, FULL_OBJECT_CHECKSUMS,
     _BotoProgressAdapter, _ProgressReader, client_accepts,
@@ -257,9 +257,10 @@ class UploadMixin:
                 saved = json.load(handle)
         except Exception:
             return None
-        stale = (options is not None and saved.get("options") is not None
-                 and saved.get("options") != options)
-        if stale:
+        def _abandon():
+            # The record is about to be overwritten by a new upload's, and
+            # with it the only note of this upload id: abort it now or its
+            # parts stay on the server, invisible and billed.
             try:
                 if (saved.get("key") == key
                         and saved.get("bucket") == self.bucket
@@ -270,6 +271,11 @@ class UploadMixin:
             except Exception:
                 pass    # best effort; Incomplete uploads lists what is left
             return None
+
+        stale = (options is not None and saved.get("options") is not None
+                 and saved.get("options") != options)
+        if stale:
+            return _abandon()
         try:
             same = (
                 saved.get("key") == key
@@ -279,8 +285,10 @@ class UploadMixin:
                 and abs(float(saved.get("mtime", -1)) - float(mtime)) < 0.001
             )
         except (TypeError, ValueError):
-            return None
-        return str(saved.get("upload_id") or "") if same else None
+            return _abandon()
+        if not same:
+            return _abandon()
+        return str(saved.get("upload_id") or "")
 
     def _write_upload_state(self, path, key, upload_id, size, mtime, chunk_size,
                             options=None):
@@ -388,8 +396,18 @@ class UploadMixin:
             try:
                 done = self._uploaded_parts(key, upload_id)
             except Exception as exc:
+                if is_transient_error(exc):
+                    # Throttling or a dropped connection says nothing about
+                    # the upload; starting over here orphaned one that might
+                    # be nearly done. Let the job's retry try again.
+                    raise
                 if log_fn:
                     log_fn(f"cannot resume '{key}' ({exc}); starting over")
+                try:
+                    self.client.abort_multipart_upload(
+                        Bucket=self.bucket, Key=key, UploadId=upload_id)
+                except Exception:
+                    pass    # usually already gone (NoSuchUpload)
                 upload_id = None
         if not upload_id:
             upload_id = self.client.create_multipart_upload(

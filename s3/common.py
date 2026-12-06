@@ -409,6 +409,13 @@ class RateLimiter:
         self._last = self._time()
         self._lock = threading.Lock()
 
+    def set_rate(self, rate_bps):
+        """Change the ceiling in place for every transfer sharing this bucket."""
+        with self._lock:
+            self.rate_bps = float(rate_bps or 0)
+            self.capacity = self.rate_bps
+            self._tokens = min(self._tokens, self.capacity)
+
     def consume(self, amount) -> float:
         """Charge *amount* bytes, sleeping as needed. Returns seconds slept."""
         amount = int(amount or 0)

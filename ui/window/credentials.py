@@ -21,6 +21,16 @@ class CredentialsMixin:
                 "Profile switching is disabled while uploads/downloads are active.",
             )
             return
+        if self.bucket_enter_active():
+            # The open still in flight would land the old account's bucket,
+            # endpoint and client on the shared model after the switch.
+            QMessageBox.information(
+                self,
+                "Switch profile",
+                "A bucket is still opening; wait for it to finish (or fail) "
+                "before switching profile.",
+            )
+            return
         dlg = ProfileSwitchWindow(self)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
@@ -71,7 +81,10 @@ class CredentialsMixin:
         self.credential_process = str(
             getattr(prof, "credential_process", "") or "")
         self.set_accent(getattr(prof, "color", ""))
-        self.data_model.binding_cache.clear()
+        # A new dict, not clear(): every worker clone shares the old one by
+        # reference, and a late rebind in one of them must not write the old
+        # account's bindings into the new profile's cache.
+        self.data_model.binding_cache = {}
         if getattr(self.data_model, "sse_c_key", b""):
             # A key chosen for one account's objects is not a default for
             # the next account's.
@@ -113,6 +126,12 @@ class CredentialsMixin:
             self.actUseTrash.blockSignals(True)
             self.actUseTrash.setChecked(self.trash_enabled())
             self.actUseTrash.blockSignals(False)
+        # The second pane in "this account" mode lists through the shared
+        # model: its rows belong to the account being left, and F5/F6 on them
+        # would act on same-named keys in the new one. Start it over.
+        pane = getattr(self, "second_pane", None)
+        if pane is not None and pane.current_mode() == pane.REMOTE:
+            pane.set_remote("", "")
         self.navigate(show_loading=True)
         # As a fresh window does: the profile reopens where it was left, and
         # that landing is what selects its saved tab (see _restore_tab_for).

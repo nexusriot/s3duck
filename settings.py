@@ -142,6 +142,10 @@ class SettingsWindow(QDialog):
         self.readOnly.setChecked(str_to_bool(read_only))
         self.requesterPays.setChecked(str_to_bool(requester_pays))
         self._sync_expiry_label()
+        # Validate once with every field filled in: the credential-process
+        # field is set before its signal is connected, so a profile with only
+        # a command would otherwise open with OK greyed out.
+        self.on_text_changed()
 
     def import_from_aws(self):
         profiles = load_aws_profiles()

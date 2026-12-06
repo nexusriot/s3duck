@@ -275,6 +275,12 @@ class Model(
             rate = float(bytes_per_sec or 0)
         except (TypeError, ValueError):
             rate = 0.0
+        if rate > 0 and self.rate_limiter is not None and hasattr(
+                self.rate_limiter, "set_rate"):
+            # In place: every clone already handed out shares this bucket, so
+            # the cap stays one total instead of one per generation of jobs.
+            self.rate_limiter.set_rate(rate)
+            return self.rate_limiter
         self.rate_limiter = RateLimiter(rate) if rate > 0 else None
         return self.rate_limiter
 

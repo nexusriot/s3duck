@@ -12,13 +12,27 @@ from PyQt6.QtGui import QColor, QImage
 from PyQt6.QtWidgets import QMessageBox
 from core.entries import Item
 from model import FSObjectType, Model
-from tests.support import PROJECT_ROOT, _StubModel, _ensure_qapp, make_main_window
+from tests.support import (
+    _ensure_qapp,
+    _pump,
+    _StubModel,
+    _StubWindowCase,
+    make_main_window,
+    PROJECT_ROOT,
+)
 from ui.widgets.thumbnails import (
-    THUMB_MAX_BYTES, ThumbnailCache, ThumbnailLoader, thumbnail_image,
+    decode_raster,
+    THUMB_MAX_BYTES,
+    thumbnail_image,
+    ThumbnailCache,
+    ThumbnailLoader,
     wants_thumbnail,
 )
 from ui.window.external_edit import conflict_copy_key
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+import shutil
+import tempfile
+import threading
 
 
 def _png(width=40, height=20, colour="red"):
@@ -419,6 +433,256 @@ class ThumbnailWindowTests(unittest.TestCase):
         again = self._window()
         self.assertTrue(again.thumbnail_view_active(),
                         "the view was not restored at startup")
+
+
+class RasterOnlyDecodeTests(unittest.TestCase):
+    """REGRESSION (UI freeze from a listing): Qt chooses an image decoder
+    from the bytes, so an SVG uploaded as "photo.png" reached the SVG
+    renderer through the preview and the thumbnail grid. A two-kilobyte
+    document of nested <use> elements takes minutes to draw."""
+
+    SVG = (b'<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">'
+           b'<rect width="8" height="8"/></svg>')
+
+    @classmethod
+    def setUpClass(cls):
+        cls._app = _ensure_qapp()
+
+    def _png(self):
+        image = QImage(8, 8, QImage.Format.Format_RGB32)
+        image.fill(0xFF3366)
+        payload = QByteArray()
+        buffer = QBuffer(payload)
+        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+        image.save(buffer, "PNG")
+        return bytes(payload)
+
+    def test_a_real_raster_still_decodes(self):
+        self.assertFalse(decode_raster(self._png()).isNull())
+        self.assertIsNotNone(thumbnail_image(self._png()))
+
+    def test_an_svg_is_never_rendered_whatever_it_is_called(self):
+        self.assertTrue(decode_raster(self.SVG).isNull())
+        self.assertIsNone(thumbnail_image(self.SVG))
+
+    def test_junk_and_nothing_are_not_images(self):
+        self.assertTrue(decode_raster(b"not an image").isNull())
+        self.assertTrue(decode_raster(b"").isNull())
+        self.assertTrue(decode_raster(None).isNull())
+
+
+class ExternalEditSaveTests(_StubWindowCase):
+    """REGRESSIONS in "Edit in external app": a save stripped the object's
+    metadata, class and tags; and an upload refused while the window was
+    closing lost the user's edits with the temp folder."""
+
+    def _editing(self, model):
+        with patch.object(main_window, "DataModel", _StubModel):
+            win = make_main_window(PROJECT_ROOT, self.settings)
+        win.data_model.bucket = "bkt"
+        win.data_model.clone_for_worker = lambda: model
+        self.rescue = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.rescue, ignore_errors=True)
+        win._unsaved_edits_dir = lambda: self.rescue
+        with patch.object(external_edit, "run_with_progress", _inline), \
+                patch.object(external_edit.QDesktopServices, "openUrl"):
+            path = win.edit_externally("doc.txt")
+        time.sleep(0.01)
+        with open(path, "wb") as handle:
+            handle.write(b"two hours of edits")
+        return win, path
+
+    def _close(self, win):
+        with patch.object(external_edit, "run_with_progress", _inline), \
+                patch.object(external_edit.QMessageBox, "question",
+                             return_value=QMessageBox.StandardButton.Yes), \
+                patch.object(external_edit.QMessageBox, "warning") as warn:
+            win.close()
+        return warn
+
+    def test_edits_refused_at_close_are_kept_and_the_user_is_told_where(self):
+        model = _EditModel()
+        win, _path = self._editing(model)
+        model.etag = "someone-else"          # changed on the server meanwhile
+        warn = self._close(win)
+        kept = os.listdir(self.rescue)
+        self.assertEqual(len(kept), 1)
+        with open(os.path.join(self.rescue, kept[0]), "rb") as handle:
+            self.assertEqual(handle.read(), b"two hours of edits")
+        self.assertIn(os.path.join(self.rescue, kept[0]),
+                      warn.call_args.args[2])
+
+    def test_a_save_that_succeeds_leaves_nothing_behind(self):
+        model = _EditModel()
+        win, _path = self._editing(model)
+        warn = self._close(win)
+        self.assertFalse(warn.called)
+        self.assertEqual(os.listdir(self.rescue), [])
+        self.assertEqual(model.body, b"two hours of edits")
+
+    def test_every_save_route_asks_to_keep_the_objects_properties(self):
+        seen = []
+
+        class _Recording(_EditModel):
+            def put_object_body(self, key, data, **kw):
+                seen.append(kw.get("preserve_properties"))
+                return super().put_object_body(key, data, **kw)
+
+        win, _path = self._editing(_Recording())
+        self._close(win)
+        self.assertEqual(seen, [True])
+
+
+class _SlowEditModel(_EditModel):
+    """Uploads wait for a release, so a second save lands mid-upload."""
+
+    def __init__(self):
+        super().__init__()
+        self.release = threading.Event()
+        self.entered = threading.Event()
+
+    def put_object_body(self, key, data, if_match="", **_kw):
+        self.entered.set()
+        self.release.wait(5)
+        return super().put_object_body(key, data, if_match)
+
+
+class ExternalEditEdgeTests(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls._app = _ensure_qapp()
+
+    def _window(self, model):
+        settings = QSettings("s3duck-tests-edge", "s3duck-tests-edge")
+        settings.clear()
+        self.addCleanup(settings.clear)
+        with patch.object(main_window, "DataModel", _StubModel):
+            win = make_main_window(PROJECT_ROOT, settings)
+        win.data_model.bucket = "bkt"
+        win.data_model.clone_for_worker = lambda: model
+        self.addCleanup(lambda: (win.stop_external_edits(ask=False), win.close()))
+        with patch.object(external_edit, "run_with_progress", _inline), \
+                patch.object(external_edit.QDesktopServices, "openUrl"):
+            path = win.edit_externally("doc.txt")
+        return win, path
+
+    def _write(self, path, body):
+        time.sleep(0.01)
+        with open(path, "wb") as handle:
+            handle.write(body)
+
+    def test_a_save_during_an_upload_is_sent_after_it_not_lost(self):
+        """The second save arrives while the first PUT is still in flight;
+        it must go out afterwards, with the ETag the first one produced."""
+        model = _SlowEditModel()
+        win, path = self._window(model)
+        self._write(path, b"first")
+        win._on_edit_file_changed(path)
+        win.flush_external_edits()
+        self.assertTrue(model.entered.wait(5))
+        self._write(path, b"second")
+        win._on_edit_file_changed(path)
+        self.assertEqual(win.flush_external_edits(), 0,
+                         "a second upload started while the first ran")
+        model.release.set()
+        self.assertTrue(_pump(self._app, lambda: model.body == b"second"),
+                        f"puts: {model.puts}")
+        self.assertEqual([p[2] for p in model.puts], ["e1", "e2"])
+
+    def test_a_file_that_cannot_be_read_is_logged(self):
+        model = _EditModel()
+        win, path = self._window(model)
+        logged = []
+        win.log = logged.append
+        self._write(path, b"changed")
+        with patch("builtins.open", side_effect=OSError("locked")):
+            win._on_edit_file_changed(path)
+            win.flush_external_edits()
+        self.assertTrue(any("could not read" in m for m in logged), logged)
+        self.assertEqual(model.puts, [])
+
+    def test_a_vanished_file_is_not_uploaded(self):
+        model = _EditModel()
+        win, path = self._window(model)
+        os.remove(path)
+        win._on_edit_file_changed(path)
+        self.assertEqual(win.flush_external_edits(), 0)
+        self.assertEqual(model.puts, [])
+
+    def test_a_failed_upload_on_stop_is_reported(self):
+        model = _EditModel()
+        win, path = self._window(model)
+        self._write(path, b"unsent")
+        model.put_object_body = Mock(side_effect=RuntimeError("AccessDenied"))
+        with patch.object(external_edit, "run_with_progress", _inline), \
+                patch.object(external_edit.QMessageBox, "question",
+                             return_value=QMessageBox.StandardButton.Yes), \
+                patch.object(external_edit.QMessageBox, "warning") as warn:
+            win.stop_external_edits()
+        self.assertIn("was not saved", warn.call_args.args[2])
+
+    def test_declining_on_stop_uploads_nothing(self):
+        model = _EditModel()
+        win, path = self._window(model)
+        self._write(path, b"unsent")
+        with patch.object(external_edit.QMessageBox, "question",
+                          return_value=QMessageBox.StandardButton.No):
+            win.stop_external_edits()
+        self.assertEqual(model.puts, [])
+
+    def test_a_cancelled_open_does_nothing(self):
+        model = _EditModel()
+        settings = QSettings("s3duck-tests-edge2", "s3duck-tests-edge2")
+        settings.clear()
+        self.addCleanup(settings.clear)
+        with patch.object(main_window, "DataModel", _StubModel):
+            win = make_main_window(PROJECT_ROOT, settings)
+        self.addCleanup(win.close)
+        win.data_model.clone_for_worker = lambda: model
+        with patch.object(external_edit, "run_with_progress", return_value=(None, None)):
+            self.assertIsNone(win.edit_externally("doc.txt"))
+        self.assertEqual(win.external_edits(), {})
+
+    def test_a_late_result_for_a_stopped_edit_is_ignored(self):
+        model = _EditModel()
+        win, path = self._window(model)
+        thread = Mock()
+        win.stop_external_edits(ask=False)
+        win._on_edit_uploaded(path, (1, 1), "doc.txt", '"e9"', None, thread)
+
+
+class ThumbnailEdgeTests(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls._app = _ensure_qapp()
+
+    def test_an_image_that_did_not_decode_is_not_cached(self):
+        settings = QSettings("s3duck-tests-edge3", "s3duck-tests-edge3")
+        settings.clear()
+        self.addCleanup(settings.clear)
+        with patch.object(main_window, "DataModel", _StubModel):
+            win = make_main_window(PROJECT_ROOT, settings)
+        self.addCleanup(win.close)
+        win._thumb_targets = {"k.png": ("b", "k.png", "e")}
+        win._on_thumbnail_loaded(win._thumb_loader.generation, "k.png", None)
+        self.assertEqual(len(win._thumb_cache), 0)
+        self.assertNotIn("k.png", win._thumb_targets)
+        win._on_thumbnail_loaded(win._thumb_loader.generation, "unknown.png",
+                                 object())
+        self.assertEqual(len(win._thumb_cache), 0)
+
+    def test_a_truncated_body_gives_no_thumbnail(self):
+        loader = ThumbnailLoader()
+        self.addCleanup(loader.shutdown)
+        got = []
+        loader.loaded.connect(lambda g, k, image: got.append(image))
+        loader.request(types.SimpleNamespace(get_object_preview=lambda k, c: {
+            "data": b"\x89PNG partial", "truncated": True}), "big.png")
+        _pump(self._app, lambda: got)
+        self.assertEqual(got, [None])
+
 
 
 if __name__ == "__main__":

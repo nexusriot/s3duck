@@ -3,8 +3,8 @@
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
-    QHBoxLayout, QLabel, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
-    QVBoxLayout, QWidget,
+    QHBoxLayout, QLabel, QMenu, QProgressBar, QPushButton, QScrollArea,
+    QSizePolicy, QVBoxLayout, QWidget,
 )
 from core.formatting import _scaled_bar_values
 from core.job_footprint import EXCLUSIVE
@@ -86,6 +86,8 @@ class _QEntry:
         # Bytes this run has moved, for its history record.
         self.bytes_done = 0
         self.bytes_total = 0
+        # Why a queued job has not started yet ("" when it is about to).
+        self.wait_reason = ""
 
 
 class _QueueRow(QWidget):
@@ -94,6 +96,8 @@ class _QueueRow(QWidget):
     details_requested = pyqtSignal(int)
     pause_requested = pyqtSignal(int)
     resume_requested = pyqtSignal(int)
+    # (entry id, "first" | "up" | "down" | "last") for a waiting row.
+    move_requested = pyqtSignal(int, str)
 
     _OP_ICONS = {
         "upload": "⬆", "download": "⬇", "delete": "✕",
@@ -121,6 +125,15 @@ class _QueueRow(QWidget):
 
         self._desc = QLabel(entry.label)
         self._desc.setMinimumWidth(120)
+        # What a waiting job waits for; empty, and hidden, otherwise.
+        self._why = QLabel("")
+        self._why.setStyleSheet("color: gray; font-size: 90%;")
+        self._why.setMinimumWidth(60)
+        self._why.setSizePolicy(QSizePolicy.Policy.Ignored,
+                                QSizePolicy.Policy.Preferred)
+        self._why.hide()
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._show_menu)
 
         self._status = QLabel("queued")
         self._status.setFixedWidth(72)
@@ -170,6 +183,7 @@ class _QueueRow(QWidget):
         row.setContentsMargins(4, 2, 4, 2)
         row.addWidget(icon)
         row.addWidget(self._desc, 1)
+        row.addWidget(self._why, 1)
         row.addWidget(self._status)
         row.addWidget(self._bar, 1)
         row.addWidget(self._details_btn)
@@ -189,6 +203,8 @@ class _QueueRow(QWidget):
 
     def set_status(self, status: str):
         self._update_status_style(status)
+        if status != "queued":
+            self.set_wait_reason("")
         if status in ("done", "cancelled", "error"):
             self._bar.setRange(0, 1)
             self._bar.setValue(1 if status == "done" else 0)
@@ -202,6 +218,33 @@ class _QueueRow(QWidget):
         self._retry_btn.setVisible(
             status in ("cancelled", "error") and not self._retried)
         self._details_btn.setVisible(status == "error")
+
+    def set_wait_reason(self, text: str):
+        text = text or ""
+        self._why.setText(text)
+        self._why.setToolTip(text)
+        self._why.setVisible(bool(text))
+        self._status.setToolTip(text)
+
+    def wait_reason(self) -> str:
+        return self._why.text()
+
+    def menu_actions(self):
+        """``[(label, where, enabled)]`` for the row's context menu."""
+        waiting = self._status.text() == "queued"
+        return [("Run next", "first", waiting), ("Move up", "up", waiting),
+                ("Move down", "down", waiting),
+                ("Move to end", "last", waiting)]
+
+    def _show_menu(self, pos):
+        menu = QMenu(self)
+        for label, where, enabled in self.menu_actions():
+            act = menu.addAction(label)
+            act.setEnabled(enabled)
+            act.triggered.connect(
+                lambda _c=False, w=where:
+                self.move_requested.emit(self._entry_id, w))
+        menu.exec(self.mapToGlobal(pos))
 
     def set_retried(self, retried: bool):
         self._retried = bool(retried)
@@ -231,6 +274,7 @@ class TransferQueuePanel(QWidget):
     resume_all_requested = pyqtSignal()
     restore_requested = pyqtSignal()
     discard_requested = pyqtSignal()
+    move_requested = pyqtSignal(int, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -318,6 +362,7 @@ class TransferQueuePanel(QWidget):
         row.details_requested.connect(self.details_requested)
         row.pause_requested.connect(self.pause_requested)
         row.resume_requested.connect(self.resume_requested)
+        row.move_requested.connect(self.move_requested)
         self._rows[entry.entry_id] = row
         count = self._content_lay.count()
         self._content_lay.insertWidget(count - 1, row)
@@ -327,6 +372,37 @@ class TransferQueuePanel(QWidget):
         row = self._rows.get(entry.entry_id)
         if row is not None:
             row.set_status(entry.status)
+
+    def set_wait_reason(self, entry_id: int, text: str):
+        row = self._rows.get(entry_id)
+        if row is not None:
+            row.set_wait_reason(text)
+
+    def wait_reason(self, entry_id: int) -> str:
+        row = self._rows.get(entry_id)
+        return row.wait_reason() if row is not None else ""
+
+    def sync_queued_order(self, entry_ids):
+        """
+        Show the rows of *entry_ids* in that order, in the places those rows
+        already hold, so running and finished rows stay where they are.
+        """
+        rows = [self._rows[eid] for eid in entry_ids if eid in self._rows]
+        slots = sorted(self._content_lay.indexOf(r) for r in rows)
+        for row in rows:
+            self._content_lay.removeWidget(row)
+        for slot, row in zip(slots, rows):
+            self._content_lay.insertWidget(slot, row)
+
+    def row_order(self) -> list:
+        """Entry ids in display order (for tests)."""
+        by_widget = {id(r): eid for eid, r in self._rows.items()}
+        out = []
+        for i in range(self._content_lay.count()):
+            w = self._content_lay.itemAt(i).widget()
+            if w is not None and id(w) in by_widget:
+                out.append(by_widget[id(w)])
+        return out
 
     def remove_entry(self, entry_id):
         row = self._rows.pop(entry_id, None)

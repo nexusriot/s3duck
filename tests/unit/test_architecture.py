@@ -532,11 +532,12 @@ class DebianPackagingTests(unittest.TestCase):
         self.assertTrue(match, "no python3 version floor in Depends")
         declared = (int(match.group(1)), int(match.group(2)))
 
-        readme = os.path.join(self.ROOT, "README.md")
-        with open(readme, encoding="utf-8") as handle:
+        design = os.path.join(self.ROOT, "docs", "DESIGN.md")
+        with open(design, encoding="utf-8") as handle:
             text = handle.read()
         row = re.search(r"\|\s*Python\s*\|\s*≥\s*(\d+)\.(\d+)\s*\|", text)
-        self.assertTrue(row, "no Python row in the README requirements table")
+        self.assertTrue(row, "no Python row in the requirements table "
+                             "(docs/DESIGN.md)")
         documented = (int(row.group(1)), int(row.group(2)))
         self.assertEqual(declared, documented)
 
@@ -570,8 +571,13 @@ class DocumentationAccuracyTests(unittest.TestCase):
     ARROWS = {"←": "Left", "→": "Right", "↑": "Up", "↓": "Down"}
 
     def _readme(self):
-        with open(os.path.join(self.ROOT, "README.md")) as handle:
-            return handle.read()
+        # The README is the short version; docs/DESIGN.md carries the full
+        # feature list. A claim in either has to hold.
+        text = []
+        for name in ("README.md", os.path.join("docs", "DESIGN.md")):
+            with open(os.path.join(self.ROOT, name), encoding="utf-8") as handle:
+                text.append(handle.read())
+        return "\n".join(text)
 
     def _code(self):
         sources = read_app_sources(self.ROOT)

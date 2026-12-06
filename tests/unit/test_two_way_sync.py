@@ -14,10 +14,20 @@ from core.two_way import (
     build_state, load_state, md5_matches, plan_two_way, resolve_conflict,
     save_state, state_path,
 )
-from tests.support import PROJECT_ROOT, _StubModel, _ensure_qapp, make_main_window
+from tests.support import (
+    _ensure_qapp,
+    _StubModel,
+    _StubWindowCase,
+    make_main_window,
+    patch_app_wide,
+    PROJECT_ROOT,
+)
 from ui.dialogs.compare import SyncDialog
 from ui.window.two_way import plan_two_way_pass, remote_digest_tree
 from unittest.mock import Mock, patch
+import json
+import shutil
+from core import two_way
 
 
 def _state(*rels, size=1, mtime=100.0, etag="e"):
@@ -350,6 +360,110 @@ class SyncDialogTwoWayTests(_WindowCase):
         self.assertTrue(dlg._delete_extra.isEnabled())
         self.assertTrue(dlg._btn_keep_local.isHidden())
         self.assertEqual(dlg.direction(), "upload")
+
+
+class TwoWayStateEntriesTests(unittest.TestCase):
+    """REGRESSION (a pair that could never sync again): one malformed entry
+    in the state file raised out of the planner on every run."""
+
+    def _load(self, paths):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        path = os.path.join(folder, "state.json")
+        with open(path, "w") as handle:
+            json.dump({"meta": {}, "paths": paths}, handle)
+        return two_way.load_state(path)
+
+    def test_unreadable_entries_are_dropped_and_good_ones_kept(self):
+        good = {"local": [3, 10.5], "remote": [3, "etag"]}
+        state = self._load({
+            "ok": good, "text": "x", "short": {"local": [1]},
+            "words": {"local": ["a", "b"], "remote": [1, "e"]},
+            "flag": {"local": [True, 1.0]}, "list": [1, 2]})
+        self.assertEqual(state, {"ok": good})
+
+    def test_a_dropped_entry_can_never_become_a_delete(self):
+        state = self._load({"gone-here": "garbage", "both": {"local": [1]}})
+        plan = two_way.plan_two_way(
+            {"both": (1, 5.0)}, {"gone-here": (1, "e"), "both": (1, "e")},
+            state)
+        self.assertFalse(
+            [a for a in plan if "delete" in a["action"].lower()], plan)
+
+
+class RetryKeepsTheFollowUpTests(_StubWindowCase):
+    """REGRESSION (every file a conflict on the next run): a retried job
+    did not inherit on_finished, so a two-way sync that succeeded on its
+    second attempt never wrote its state."""
+
+    def test_a_two_way_sync_records_its_state_after_a_retry(self):
+        win = self._window()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        win.TWO_WAY_STATE_DIR = os.path.join(tmp.name, "state")
+        local = os.path.join(tmp.name, "l")
+        os.makedirs(local)
+        with open(os.path.join(local, "a"), "wb") as handle:
+            handle.write(b"NEW")
+        calls = []
+
+        class _Flaky:
+            bucket = "bkt"
+            parallel_files = 1
+
+            def upload_file(self, *_a, **_kw):
+                calls.append(1)
+                if len(calls) == 1:
+                    raise RuntimeError("boom")
+
+        recorded = []
+        win._record_two_way_state = lambda *a, **_kw: recorded.append(a)
+        with patch.object(type(win.data_model), "clone_for_worker",
+                          lambda _s: _Flaky()), \
+                patch_app_wide("QMessageBox"):
+            entry = win.start_two_way_sync(
+                [{"action": "upload", "rel": "a", "size": 3}],
+                local, "p/", {})
+            self.assertTrue(self._pump(lambda: entry.status == "error"))
+            win._on_queue_retry_requested(entry.entry_id)
+            fresh = max(win._queue_entries.values(),
+                        key=lambda e: e.entry_id)
+            self.assertIsNot(fresh, entry)
+            self.assertTrue(self._pump(lambda: fresh.status == "done"))
+        self.assertIsNotNone(fresh.on_finished)
+        self.assertTrue(recorded, "the successful retry recorded no state")
+
+
+class SyncDialogEdgeTests(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls._app = _ensure_qapp()
+
+    def _dialog(self, actions):
+        mw = types.SimpleNamespace(two_way_state_file=lambda *a: "")
+        dlg = SyncDialog(None, mw, types.SimpleNamespace(bucket="b"), "p/")
+        self.addCleanup(dlg.close)
+        dlg._actions = list(actions)
+        dlg._render_plan()
+        return dlg
+
+    def test_resolving_leaves_non_conflicts_alone(self):
+        dlg = self._dialog([
+            {"action": UPLOAD, "rel": "a", "size": 1, "reason": "new locally"},
+            {"action": CONFLICT, "rel": "b", "size": 1, "reason": "changed on both sides"}])
+        dlg._table.selectAll()
+        self.assertEqual(dlg.resolve_selected("remote"), 1)
+        self.assertEqual([a["action"] for a in dlg._actions], [UPLOAD, "download"])
+        dlg._table.clearSelection()
+        self.assertEqual(dlg.resolve_selected("local"), 0)
+
+    def test_skipped_keys_are_named_in_the_summary(self):
+        dlg = self._dialog([])
+        dlg._skipped_keys = ["/x", "a\\b"]
+        dlg._render_plan()
+        self.assertIn("2 object(s) skipped", dlg._info.text())
+
 
 
 if __name__ == "__main__":

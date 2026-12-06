@@ -280,6 +280,9 @@ class CopyMixin:
         if log_fn:
             log_fn(f"streamed {src_key} -> {dst_bucket}/{dst_key}")
 
+    SSE_CREATE_FIELDS = ("ServerSideEncryption", "SSEKMSKeyId",
+                         "BucketKeyEnabled")
+
     def _oversized_copy_source(self, exc, src_key, src_bucket="") -> int:
         """
         The source's size when a CopyObject was refused for being too big,
@@ -335,7 +338,8 @@ class CopyMixin:
         args.update(extra or {})
         return args
 
-    def _source_tagging(self, src_bucket, src_key, log_fn=None) -> str:
+    def _source_tagging(self, src_bucket, src_key, log_fn=None,
+                        version_id="") -> str:
         """
         The source's tags as the url-encoded string CreateMultipartUpload
         takes, or "" when it has none or they cannot be read.
@@ -345,7 +349,10 @@ class CopyMixin:
         5 GiB used to delete the only copy of its tags.
         """
         try:
-            resp = self.client.get_object_tagging(Bucket=src_bucket, Key=src_key)
+            params = {"Bucket": src_bucket, "Key": src_key}
+            if version_id:
+                params["VersionId"] = version_id
+            resp = self.client.get_object_tagging(**params)
         except botocore.exceptions.ClientError as exc:
             code = (exc.response.get("Error") or {}).get("Code", "")
             if code not in self.TAG_READ_UNAVAILABLE_CODES:
@@ -557,15 +564,51 @@ class CopyMixin:
                 head = self.client.head_object(Bucket=self.bucket, Key=src_key)
                 if head.get("ContentLength") is not None:
                     known_size = int(head["ContentLength"])
-                self._copy_multipart(
-                    src_key, dst_key, size=known_size, dst_bucket=dst_bucket,
-                    # The create args are read from the source's own HEAD,
-                    # which already names its class; passing it again is
-                    # what holds when the copy was asked to preserve it.
-                    create_args=self._copy_create_args(
-                        src_key, extra=preserved, head=head),
-                    source_head=head,
-                    log_fn=log_fn, cancel_event=cancel_event)
+                # The create args are read from the source's own HEAD,
+                # which already names its class; passing it again is
+                # what holds when the copy was asked to preserve it.
+                create = self._copy_create_args(
+                    src_key, extra=preserved, head=head)
+                if cross_bucket:
+                    # Same policy as the single copy (_head_for_in_bucket_copy):
+                    # a copy that leaves the bucket takes the destination's
+                    # default encryption, not the source's KMS key.
+                    for field in self.SSE_CREATE_FIELDS:
+                        create.pop(field, None)
+                if storage_class == "STANDARD":
+                    # A retry after the class was refused: do not let the
+                    # source HEAD hand the refused class straight back.
+                    create.pop("StorageClass", None)
+                try:
+                    self._copy_multipart(
+                        src_key, dst_key, size=known_size,
+                        dst_bucket=dst_bucket, create_args=create,
+                        source_head=head,
+                        log_fn=log_fn, cancel_event=cancel_event)
+                except botocore.exceptions.ClientError as exc:
+                    # The fallbacks the single copy has, mirrored: a class or
+                    # an encryption the backend lists but refuses on a write
+                    # costs the attribute, not the copy.
+                    code = exc.response.get("Error", {}).get("Code", "")
+                    if (create.get("StorageClass")
+                            and code in self.UNSUPPORTED_STORAGE_CLASS_CODES):
+                        create.pop("StorageClass", None)
+                        what = "its class"
+                    elif (code == "NotImplemented"
+                          and any(f in create for f in self.SSE_CREATE_FIELDS)):
+                        for field in self.SSE_CREATE_FIELDS:
+                            create.pop(field, None)
+                        what = "its encryption"
+                    else:
+                        raise
+                    if log_fn:
+                        log_fn(f"multipart copy of '{src_key}' refused "
+                               f"({code}); retrying without {what}")
+                    self._copy_multipart(
+                        src_key, dst_key, size=known_size,
+                        dst_bucket=dst_bucket, create_args=create,
+                        source_head=head,
+                        log_fn=log_fn, cancel_event=cancel_event)
             except botocore.exceptions.ClientError as exc:
                 # The size route and the location route are independent: a
                 # destination this client cannot reach refuses the multipart

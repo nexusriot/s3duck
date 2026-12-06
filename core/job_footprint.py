@@ -19,6 +19,7 @@ A wider footprint only ever costs parallelism, never correctness.
 """
 
 import os
+import sys
 from dataclasses import dataclass, field
 
 
@@ -44,7 +45,13 @@ EXCLUSIVE = Footprint(exclusive=True)
 def _norm_local(path) -> str:
     if not path:
         return ""
-    return os.path.normcase(os.path.abspath(str(path)))
+    # realpath, so a symlinked folder and its target are one place; casefold
+    # on macOS and Windows, whose volumes fold case by default (normcase is
+    # a no-op on macOS) -- the same rule as s3.common._local_collision_key.
+    path = os.path.normcase(os.path.realpath(os.path.abspath(str(path))))
+    if sys.platform in ("darwin", "win32"):
+        path = path.casefold()
+    return path
 
 
 def _folder_key(key, _is_folder) -> str:
@@ -184,23 +191,36 @@ def _paths_overlap(a, b) -> bool:
     return a.startswith(b_dir) or b.startswith(a_dir)
 
 
-def conflicts(a: Footprint, b: Footprint) -> bool:
-    """True when the two jobs must not run at the same time."""
+def overlap(a: Footprint, b: Footprint):
+    """
+    What makes the two jobs conflict, or None when they may run together.
+
+    ``("exclusive", None)`` when either job runs alone, ``("remote",
+    "bucket/prefix")`` or ``("local", path)`` for the first shared place one
+    of them writes. Used to tell the user why a job is still waiting.
+    """
     if a.exclusive or b.exclusive:
-        return True
+        return ("exclusive", None)
     for bucket_a, key_a, mode_a in a.remote:
         for bucket_b, key_b, mode_b in b.remote:
             if mode_a == _READ and mode_b == _READ:
                 continue
             if bucket_a == bucket_b and _keys_overlap(key_a, key_b):
-                return True
+                shorter = key_a if len(key_a) <= len(key_b) else key_b
+                return ("remote", f"{bucket_a}/{shorter}")
     for path_a, mode_a in a.local:
         for path_b, mode_b in b.local:
             if mode_a == _READ and mode_b == _READ:
                 continue
             if _paths_overlap(path_a, path_b):
-                return True
-    return False
+                shorter = path_a if len(path_a) <= len(path_b) else path_b
+                return ("local", shorter or "(all local files)")
+    return None
+
+
+def conflicts(a: Footprint, b: Footprint) -> bool:
+    """True when the two jobs must not run at the same time."""
+    return overlap(a, b) is not None
 
 
 def runnable(queued, running, limit):
@@ -231,3 +251,56 @@ def runnable(queued, running, limit):
         else:
             ahead.append(fp)
     return chosen
+
+
+def _describe_block(entry, other, why) -> str:
+    name = getattr(other, "label", "") or "another job"
+    kind, place = why
+    if kind == "exclusive":
+        if entry.footprint.exclusive:
+            return (f"waits for “{name}” — this job runs alone (another "
+                    "connection, or rows the queue cannot check)")
+        return f"waits for “{name}”, which runs alone"
+    if kind == "remote":
+        return f"waits for “{name}” — both touch {place or '(whole bucket)'}"
+    return f"waits for “{name}” — both touch {place}"
+
+
+def wait_reasons(queued, running, limit):
+    """
+    ``{id(entry): text}`` for every queued entry that is not about to start.
+
+    Mirrors :func:`runnable` exactly, so the reason shown is the reason the
+    scheduler applies: the first running job, or job queued ahead, that this
+    one conflicts with -- or, when nothing conflicts, the slot limit.
+    """
+    limit = max(1, int(limit))
+    active = list(running)
+    ahead = []
+    free = max(0, limit - len(active))
+    reasons = {}
+    for entry in queued:
+        fp = entry.footprint
+        why = None
+        for other in active:
+            found = overlap(fp, other.footprint)
+            if found is not None:
+                why = _describe_block(entry, other, found)
+                break
+        if why is None:
+            for other in ahead:
+                found = overlap(fp, other.footprint)
+                if found is not None:
+                    why = _describe_block(entry, other, found)
+                    break
+        if why is None:
+            if free > 0:
+                # runnable() would start it now.
+                free -= 1
+                active.append(entry)
+                continue
+            why = (f"waits for a free slot ({limit} of {limit} running; "
+                   "raise “Jobs run at once” in Transfer settings)")
+        reasons[id(entry)] = why
+        ahead.append(entry)
+    return reasons

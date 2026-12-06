@@ -29,6 +29,10 @@ from tests.support import (
     _MultipartClient, _PrefixDownloadClient, _RangedClient, _client_error,
     _dt, _ensure_qapp, make_model,
 )
+from core.objects import _object_already_there
+from s3.common import RateLimiter
+from unittest.mock import MagicMock, Mock, patch
+from utils import is_transient_error
 
 
 
@@ -3875,3 +3879,511 @@ class UploadRuleTests(unittest.TestCase):
         m = make_model()
         self.assertEqual(
             m.set_upload_rules([{"pattern": "  ", "storage_class": "X"}]), [])
+
+
+class OneLocalPathPerDownloadedKeyTests(unittest.TestCase):
+    """REGRESSION (silent data loss): relpath normalises a key, so
+    "p/a/b.txt", "p/a//b.txt" and "p/a/./b.txt" are three objects and one
+    local file. The plan handed all three to the downloader: the last one
+    written won, the job reported every object as downloaded, and on the
+    ranged path two threads shared one part file."""
+
+    def test_keys_that_normalise_to_one_path_claim_it_once(self):
+        plan = plan_prefix_download("p/", "/out", [
+            ("p/a//b.txt", 1), ("p/a/./b.txt", 1), ("p/a/b.txt", 1),
+            ("p/x/../a/b.txt", 1), ("p/a/c.txt", 1)])
+        paths = [path for _k, path, _s in plan.files]
+        self.assertEqual(len(paths), len(set(paths)))
+        self.assertEqual(sorted(k for k, _p, _s in plan.files),
+                         ["p/a/b.txt", "p/a/c.txt"])
+
+    def test_the_key_that_spells_the_path_wins_whatever_the_order(self):
+        """"a//b" sorts before "a/b" in a listing; the object a user sees
+        in the folder is the one that must arrive."""
+        for order in ([("p/a//b.txt", 1), ("p/a/b.txt", 1)],
+                      [("p/a/b.txt", 1), ("p/a//b.txt", 1)]):
+            plan = plan_prefix_download("p/", "/out", order)
+            self.assertEqual([k for k, _p, _s in plan.files], ["p/a/b.txt"])
+            self.assertEqual(plan.unsafe, ["p/a//b.txt"])
+
+    def test_the_loser_is_named_with_the_key_it_lost_to(self):
+        plan = plan_prefix_download(
+            "p/", "/out", [("p/a/b.txt", 1), ("p/a//b.txt", 1)])
+        self.assertIn("p/a/b.txt", plan.reasons["p/a//b.txt"])
+        self.assertIn("same local file", plan.reasons["p/a//b.txt"])
+
+    def test_case_twins_collide_only_where_the_filesystem_folds_case(self):
+        entries = [("p/Report.txt", 1), ("p/report.txt", 1)]
+        with patch("s3.common.sys.platform", "darwin"):
+            folded = plan_prefix_download("p/", "/out", entries)
+        with patch("s3.common.sys.platform", "linux"):
+            exact = plan_prefix_download("p/", "/out", entries)
+        self.assertEqual(len(folded.files), 1)
+        self.assertEqual(len(folded.unsafe), 1)
+        self.assertEqual(len(exact.files), 2)
+
+    def test_a_folder_download_writes_the_survivor_and_reports_the_other(self):
+        bodies = {"p/a//b.txt": b"B" * 64, "p/a/b.txt": b"A" * 64}
+        m = make_model(bucket="b")
+        m.resume_threshold = 10 ** 9
+        m._client = _PrefixDownloadClient(bodies)
+        with tempfile.TemporaryDirectory() as tmp:
+            # The job ends as incomplete, naming the key -- not as a success
+            # that covered two objects with one file.
+            with self.assertRaises(DownloadIncomplete) as caught:
+                m.download_file("p/", None, tmp)
+            self.assertIn("p/a//b.txt", str(caught.exception))
+            with open(os.path.join(tmp, "p", "a", "b.txt"), "rb") as handle:
+                self.assertEqual(handle.read(), b"A" * 64)
+        fetched = [c[1]["args"][1] for c in m._client.calls
+                   if c[0] == "download_file"]
+        self.assertEqual(fetched, ["p/a/b.txt"])
+
+    def test_a_key_relpath_cannot_place_is_refused_not_raised(self):
+        """On Windows relpath raises for a key that reads as another drive;
+        one such key aborted the whole folder and the overwrite scan."""
+        real = os.path.relpath
+
+        def relpath(path, start):
+            if path.startswith("D:"):
+                raise ValueError("path is on mount 'D:', start on mount 'C:'")
+            return real(path, start)
+
+        with patch("s3.common.os.path.relpath", relpath):
+            plan = plan_prefix_download(
+                "p/", "/out", [("D:/x.txt", 1), ("p/ok.txt", 1)])
+        self.assertEqual([k for k, _p, _s in plan.files], ["p/ok.txt"])
+        self.assertEqual(plan.unsafe, ["D:/x.txt"])
+
+
+class ConflictIsNotExistsTests(unittest.TestCase):
+    """REGRESSION (file never uploaded): every 409 on a conditional write
+    was read as "the key is taken". A 409 is the service saying another
+    request on that key was in flight -- repeat this one. The worker logged
+    "skipped: it already exists" for a file that did not."""
+
+    def test_only_a_412_means_the_key_is_taken(self):
+        self.assertTrue(_object_already_there(
+            _client_error("PreconditionFailed", 412)))
+        self.assertTrue(_object_already_there(_client_error("", 412)))
+        for code in ("ConditionalRequestConflict", "OperationAborted", ""):
+            self.assertFalse(
+                _object_already_there(_client_error(code, 409)), code)
+
+    def test_a_conflict_is_a_failure_the_queue_retries(self):
+        self.assertTrue(is_transient_error(
+            _client_error("ConditionalRequestConflict", 409)))
+        self.assertTrue(is_transient_error(
+            _client_error("OperationAborted", 409)))
+
+    def test_an_upload_refused_with_409_is_not_reported_as_skipped(self):
+        class _Busy(FakeS3Client):
+            def put_object(self, **kw):
+                raise _client_error("OperationAborted", 409)
+
+            def upload_file(self, *args, **kw):
+                raise _client_error("OperationAborted", 409)
+
+        m = make_model(bucket="b")
+        m._client = _Busy()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "f.txt")
+            with open(path, "wb") as handle:
+                handle.write(b"data")
+            with self.assertRaises(Exception) as caught:
+                m.upload_file(path, "f.txt", if_none_match=True)
+        self.assertNotIsInstance(caught.exception, ObjectExists)
+
+
+class VerificationSurvivesAFailedHeadTests(unittest.TestCase):
+    """REGRESSION (corruption passed as verified): with "verify downloads"
+    on, a HEAD that failed on something transient left nothing to compare
+    with, and the file was moved into place unchecked, without a word."""
+
+    class _FlakyHead(FakeS3Client):
+        def __init__(self, heads):
+            super().__init__()
+            self._heads = list(heads)
+
+        def head_object(self, **_kwargs):
+            answer = self._heads.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        def download_file(self, _bucket, _key, path, **_kwargs):
+            with open(path, "wb") as handle:
+                handle.write(b"CORRUPT")
+
+    def _model(self, heads):
+        m = make_model(bucket="b")
+        m.verify_downloads = True
+        m.resume_threshold = 10 ** 9
+        m._client = self._FlakyHead(heads)
+        return m
+
+    def test_the_digest_is_asked_for_again_once_the_bytes_are_here(self):
+        good_md5 = "0" * 32
+        m = self._model([
+            _client_error("SlowDown", 503, "HeadObject"),
+            {"ContentLength": 7, "ETag": f'"{good_md5}"'}])
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "out.bin")
+            with self.assertRaisesRegex(Exception, "Checksum mismatch"):
+                m.download_file("k", out, tmp)
+            self.assertEqual(os.listdir(tmp), [])
+
+    def test_an_unverifiable_download_says_so(self):
+        m = self._model([_client_error("SlowDown", 503, "HeadObject"),
+                         _client_error("SlowDown", 503, "HeadObject")])
+        logs = []
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "out.bin")
+            m.download_file("k", out, tmp, log_fn=logs.append)
+            self.assertTrue(os.path.exists(out))
+        self.assertTrue(any("NOT verified" in line for line in logs), logs)
+
+
+class ResumeKeepsToTheUploadsOwnOptionsTests(unittest.TestCase):
+    """REGRESSION (object finished under the old settings): encryption,
+    storage class, tags and the checksum algorithm are fixed when a
+    multipart upload is created, and the resume record did not remember
+    them. Switch SSE-KMS on after an interrupted upload, retry, and the
+    object was completed unencrypted -- with parts sent under a checksum
+    algorithm the upload was never created with."""
+
+    PART = 1024
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.payload = os.urandom(self.PART * 3 + 17)
+        self.path = os.path.join(self.dir, "big.bin")
+        with open(self.path, "wb") as handle:
+            handle.write(self.payload)
+
+    def _model(self, client):
+        model = make_model(bucket="bkt")
+        model.upload_chunk_size = self.PART
+        model.multipart_threshold_mb = 0
+        model.transfer_concurrency = 1
+        model.upload_state_dir = os.path.join(self.dir, "state")
+        model._client = client
+        return model
+
+    def _interrupted(self):
+        client = _MultipartClient(fail_on_part=2)
+        model = self._model(client)
+        with self.assertRaises(Exception):
+            model.upload_file(self.path, "big.bin")
+        self.assertEqual(client.created, 1)
+        return client, model
+
+    def test_changed_options_start_a_new_upload_and_abort_the_old(self):
+        client, model = self._interrupted()
+        model.set_upload_options(
+            storage_class="GLACIER", checksum_algorithm="SHA256")
+        model.upload_file(self.path, "big.bin")
+        self.assertEqual(client.created, 2)
+        self.assertEqual(client.aborted, ["upload-1"])
+        created = client.uploads["upload-2"]["kw"]
+        self.assertEqual(created.get("StorageClass"), "GLACIER")
+        self.assertEqual(created.get("ChecksumAlgorithm"), "SHA256")
+        self.assertEqual(client.completed["big.bin"], self.payload)
+
+    def test_unchanged_options_still_resume(self):
+        client, model = self._interrupted()
+        model.upload_file(self.path, "big.bin")
+        self.assertEqual(client.created, 1)
+        self.assertEqual(client.aborted, [])
+        self.assertEqual(client.completed["big.bin"], self.payload)
+
+    def test_a_record_from_before_the_fingerprint_is_still_resumed(self):
+        client, model = self._interrupted()
+        state_dir = model.upload_state_dir
+        (name,) = os.listdir(state_dir)
+        record_path = os.path.join(state_dir, name)
+        with open(record_path) as handle:
+            record = json.load(handle)
+        self.assertIn("options", record)
+        del record["options"]
+        with open(record_path, "w") as handle:
+            json.dump(record, handle)
+        model.upload_file(self.path, "big.bin")
+        self.assertEqual(client.created, 1)
+
+    def test_the_record_never_holds_the_arguments_themselves(self):
+        fingerprint = Model._upload_options_fingerprint(
+            {"SSECustomerKey": "TOP-SECRET-KEY", "StorageClass": "GLACIER"})
+        self.assertNotIn("TOP-SECRET-KEY", fingerprint)
+        self.assertNotEqual(
+            fingerprint, Model._upload_options_fingerprint(
+                {"SSECustomerKey": "another", "StorageClass": "GLACIER"}))
+
+
+class StreamedCopiesKeepTagsAndHeadersTests(unittest.TestCase):
+    """REGRESSION (tags lost on a move): CopyObject carries an object's tag
+    set and every content header; an upload starts with neither. A copy
+    routed through a stream -- another region, another profile -- kept five
+    fields and no tags, and a move then deleted the source."""
+
+    class _Source:
+        def __init__(self, resp, tags):
+            self.resp, self.tags = resp, tags
+            self.tag_reads = 0
+
+        def get_object(self, **_kw):
+            return dict(self.resp, Body=io.BytesIO(b"payload"))
+
+        def get_object_tagging(self, **_kw):
+            self.tag_reads += 1
+            return {"TagSet": [{"Key": k, "Value": v}
+                               for k, v in self.tags]}
+
+    class _Destination:
+        def __init__(self):
+            self.extra = None
+
+        def upload_fileobj(self, body, _bucket, _key, ExtraArgs=None, **_kw):
+            body.read()
+            self.extra = ExtraArgs or {}
+
+    def _pair(self, resp, tags=()):
+        src = make_model(bucket="src")
+        src._client = self._Source(resp, list(tags))
+        dst = make_model(bucket="dst")
+        dst._client = self._Destination()
+        return src, dst
+
+    def test_a_cross_profile_copy_carries_the_tags(self):
+        src, dst = self._pair(
+            {"ContentLength": 7, "TagCount": 2},
+            [("team", "infra"), ("note", "a b&c")])
+        src.copy_to_model("k", dst, "k")
+        self.assertEqual(dst._client.extra.get("Tagging"),
+                         "team=infra&note=a%20b%26c")
+
+    def test_an_untagged_object_costs_no_extra_request(self):
+        src, dst = self._pair({"ContentLength": 7})
+        src.copy_to_model("k", dst, "k")
+        self.assertEqual(src._client.tag_reads, 0)
+        self.assertNotIn("Tagging", dst._client.extra)
+
+    def test_the_destinations_own_tag_rule_wins(self):
+        src, dst = self._pair({"ContentLength": 7, "TagCount": 1},
+                              [("team", "infra")])
+        dst.upload_extra_args = {"Tagging": "owner=dst"}
+        src.copy_to_model("k", dst, "k")
+        self.assertEqual(dst._client.extra.get("Tagging"), "owner=dst")
+        self.assertEqual(src._client.tag_reads, 0)
+
+    def test_language_expiry_and_redirect_survive_the_stream(self):
+        src, dst = self._pair({
+            "ContentLength": 7, "ContentType": "text/html",
+            "ContentLanguage": "de", "Expires": "Wed, 21 Oct 2037 07:28:00 GMT",
+            "WebsiteRedirectLocation": "/new"})
+        src.copy_to_model("k", dst, "k")
+        for field, value in (("ContentLanguage", "de"),
+                             ("WebsiteRedirectLocation", "/new"),
+                             ("ContentType", "text/html")):
+            self.assertEqual(dst._client.extra.get(field), value)
+        self.assertIn("Expires", dst._client.extra)
+
+    def test_the_cross_region_fallback_carries_them_too(self):
+        src, _dst = self._pair(
+            {"ContentLength": 7, "TagCount": 1, "ContentLanguage": "de"},
+            [("team", "infra")])
+        target = self._Destination()
+        src._try_bind_bucket = lambda name: (target, "ep", "eu-west-1", False)
+        src._stream_copy("k", "k2", "other-bucket")
+        self.assertEqual(target.extra.get("Tagging"), "team=infra")
+        self.assertEqual(target.extra.get("ContentLanguage"), "de")
+
+
+class UploadResumeRecordTests(unittest.TestCase):
+    def setUp(self):
+        self.m = make_model(bucket="b")
+        self.c = MagicMock()
+        self.m._client = self.c
+        self.dir = tempfile.mkdtemp()
+        self.path = os.path.join(self.dir, "state.json")
+
+    def _write(self, **record):
+        base = {"bucket": "b", "key": "k", "upload_id": "U1", "size": 100,
+                "mtime": 1.0, "chunk_size": 10}
+        base.update(record)
+        with open(self.path, "w") as handle:
+            json.dump(base, handle)
+
+    def test_a_mismatched_record_aborts_its_upload(self):
+        """The record was overwritten by the new upload's, orphaning the old
+        upload's parts on the server for good."""
+        self._write(mtime=5.0)
+        self.assertIsNone(self.m._read_upload_state(
+            self.path, "k", 100, 1.0, 10))
+        self.c.abort_multipart_upload.assert_called_once_with(
+            Bucket="b", Key="k", UploadId="U1")
+
+    def test_a_matching_record_is_resumed_untouched(self):
+        self._write()
+        self.assertEqual(
+            self.m._read_upload_state(self.path, "k", 100, 1.0, 10), "U1")
+        self.c.abort_multipart_upload.assert_not_called()
+
+
+class RateLimitTests(unittest.TestCase):
+    def test_changing_the_limit_keeps_one_shared_bucket(self):
+        """A new limiter per change made side-by-side jobs sum two caps."""
+        m = make_model()
+        first = m.set_rate_limit(1000)
+        clone = m.clone_for_worker()
+        second = m.set_rate_limit(5000)
+        self.assertIs(first, second)
+        self.assertIs(clone.rate_limiter, second)
+        self.assertEqual(second.rate_bps, 5000)
+
+    def test_set_rate_clamps_tokens(self):
+        limiter = RateLimiter(1000)
+        limiter.set_rate(10)
+        self.assertLessEqual(limiter._tokens, 10)
+
+
+class StreamCopySafetyTests(unittest.TestCase):
+    def test_cancel_during_copy_without_progress_callback_closes_source(self):
+        for route in ("profile", "fallback"):
+            with self.subTest(route=route):
+                source, dest = make_model(bucket="source"), make_model(bucket="dest")
+                event = threading.Event()
+                body = io.BytesIO(b"payload")
+                source._client = types.SimpleNamespace(
+                    get_object=lambda **kw: {"Body": body, "ContentLength": 7})
+                def upload(reader, *args, **kwargs):
+                    event.set()
+                    # Managed uploads read a non-seekable body before they
+                    # invoke progress callbacks, so the reader must check too.
+                    reader.read()
+                dest._client = types.SimpleNamespace(upload_fileobj=upload)
+                source._try_bind_bucket = lambda bucket: (dest.client, "ep", "region", True)
+                with self.assertRaises(TransferCancelled):
+                    if route == "profile":
+                        source.copy_to_model("key", dest, "copy", cancel_event=event)
+                    else:
+                        source._stream_copy("key", "copy", "dest", cancel_event=event)
+                self.assertTrue(body.closed)
+
+    def test_source_is_closed_on_upload_failure(self):
+        source, dest = make_model(bucket="source"), make_model(bucket="dest")
+        body = io.BytesIO(b"payload")
+        source._client = types.SimpleNamespace(
+            get_object=lambda **kw: {"Body": body, "ContentLength": 7})
+        dest._client = types.SimpleNamespace(upload_fileobj=Mock(side_effect=IOError("failed")))
+        with self.assertRaises(IOError):
+            source.copy_to_model("key", dest, "copy")
+        self.assertTrue(body.closed)
+
+
+class _ChangesAfterPartOne(_CopyPartClient):
+    """The source is overwritten once the first part is copied, so every
+    later part's CopySourceIfMatch is refused."""
+
+    def upload_part_copy(self, **kw):
+        if kw["PartNumber"] > 1:
+            raise botocore.exceptions.ClientError(
+                {"Error": {"Code": "PreconditionFailed",
+                           "Message": "At least one of the pre-conditions "
+                                      "you specified did not hold"}},
+                "UploadPartCopy")
+        return super().upload_part_copy(**kw)
+
+
+class MultipartCopySnapshotTests(unittest.TestCase):
+    def test_a_changed_source_stays_a_precondition_failure(self):
+        """REGRESSION: the refused copy became a bare Exception with a
+        readable message; callers (and the end-to-end suite) branch on the
+        ClientError's PreconditionFailed code."""
+        model = make_model(bucket="source")
+        client = _ChangesAfterPartOne(source_size=11)
+        model._client = client
+        model.copy_part_size = lambda *a: 5
+        model.transfer_concurrency = 1
+        with self.assertRaises(botocore.exceptions.ClientError) as caught:
+            model._copy_multipart("key", "copy", size=11)
+        self.assertEqual(caught.exception.response["Error"]["Code"],
+                         "PreconditionFailed")
+        self.assertIn("changed on the server", str(caught.exception))
+        self.assertEqual(client.completed, [])
+        self.assertEqual(len(client.aborted), 1)
+
+    def test_every_range_is_pinned_to_the_head_snapshot(self):
+        for version in (None, "null", "version-1"):
+            with self.subTest(version=version):
+                model = make_model(bucket="source")
+                client = _CopyPartClient(source_size=11, head={
+                    "ETag": '"snapshot"', "VersionId": version})
+                model._client = client
+                model.copy_part_size = lambda *a: 5
+                model._copy_multipart("key", "copy", size=8)
+                calls = client.calls_of("upload_part_copy")
+                self.assertEqual([c["CopySourceRange"] for c in calls],
+                                 ["bytes=0-4", "bytes=5-9", "bytes=10-10"])
+                for call in calls:
+                    self.assertEqual(call["CopySourceIfMatch"], '"snapshot"')
+                    self.assertEqual(call["CopySource"].get("VersionId"),
+                                     version if version != "null" else None)
+
+    def test_missing_snapshot_identity_refuses_before_creating_upload(self):
+        model = make_model(bucket="source")
+        client = _CopyPartClient(source_size=11, head={"ETag": ""})
+        model._client = client
+        with self.assertRaises(ValueError):
+            model._copy_multipart("key", "copy", size=11)
+        self.assertEqual(client.created, [])
+
+    def test_cancellation_after_last_part_does_not_complete(self):
+        model = make_model(bucket="source")
+        client = _CopyPartClient(source_size=11)
+        event = threading.Event()
+        original = client.upload_part_copy
+        def copy_part(**kwargs):
+            result = original(**kwargs)
+            event.set()
+            return result
+        client.upload_part_copy = copy_part
+        model._client = client
+        model.transfer_concurrency = 1
+        with self.assertRaises(TransferCancelled):
+            model._copy_multipart("key", "copy", size=11, cancel_event=event)
+        self.assertEqual(client.completed, [])
+        self.assertEqual(len(client.aborted), 1)
+
+
+class UploadSourceMutationTests(unittest.TestCase):
+    def test_changed_source_is_never_completed_or_resumed(self):
+        for mutation in ("truncate", "rewrite", "last_part"):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as root:
+                path = os.path.join(root, "source")
+                with open(path, "wb") as handle:
+                    handle.write(b"abcdefgh")
+                original_stat = os.stat(path)
+                client = _MultipartClient()
+                original = client.upload_part
+                def upload_part(**kwargs):
+                    response = original(**kwargs)
+                    if kwargs["PartNumber"] == (2 if mutation == "last_part" else 1):
+                        with open(path, "wb") as handle:
+                            handle.write(b"ABCDEF" if mutation == "truncate" else b"ABCDEFGH")
+                        # Restoring mtime must not hide a rewrite during the
+                        # transfer or let a retry reuse the mixed parts.
+                        os.utime(path, ns=(original_stat.st_atime_ns,
+                                           original_stat.st_mtime_ns))
+                    return response
+                client.upload_part = upload_part
+                model = make_model(bucket="dest")
+                model._client = client
+                model.upload_chunk_size = 5
+                model.transfer_concurrency = 1
+                model.upload_state_dir = os.path.join(root, "state")
+                with self.assertRaisesRegex(IOError, "changed"):
+                    model._upload_resumable(path, "key", 8)
+                self.assertNotIn("key", client.completed)
+                self.assertFalse(os.path.exists(model._upload_state_path("key", path)))

@@ -11,6 +11,10 @@ from main_window import (
     select_redundant_keys, summarize_duplicate_groups, summarize_sync_plan,
 )
 from tests.support import FakeS3Client, _dt, make_model
+import sys
+from core.search import build_search_matcher
+from core.sync_plan import local_form, split_exclude_text
+from unittest.mock import patch
 
 
 class RenameBuildingBlocksTests(unittest.TestCase):
@@ -1087,3 +1091,154 @@ class ManifestTests(unittest.TestCase):
     def test_an_empty_manifest_against_a_full_prefix(self):
         result = main_window.compare_manifest({}, {"a": (1, "e")})
         self.assertEqual(result["added"], ["a"])
+
+
+class ExcludePatternsReachDirectoriesTests(unittest.TestCase):
+    """REGRESSION (excluded files deleted): a pattern ending in "/" was a
+    literal prefix and a glob was tried only on the whole path or the file
+    name. "*.egg-info/", ".*/", "/build/" and a nested "cache*" excluded
+    nothing -- so with delete on, files the user had excluded were removed
+    as extras, by the window, the watch, two-way sync and the CLI alike."""
+
+    def test_a_globbed_directory_pattern_excludes_what_is_under_it(self):
+        match = build_exclude_matcher(["*.egg-info/", ".*/"])
+        self.assertTrue(match("pkg.egg-info/PKG-INFO"))
+        self.assertTrue(match("src/pkg.egg-info/PKG-INFO"))
+        self.assertTrue(match(".cache/x/y"))
+        self.assertTrue(match("a/.git/config"))
+        self.assertFalse(match("src/main.py"))
+        self.assertFalse(match("egg-info.txt"))
+
+    def test_a_rooted_or_dotted_directory_pattern_is_understood(self):
+        for pattern in ("/build/", "./build/", "build/"):
+            match = build_exclude_matcher([pattern])
+            self.assertTrue(match("build/out.o"), pattern)
+            self.assertFalse(match("rebuild/out.o"), pattern)
+
+    def test_a_directory_path_pattern_may_glob(self):
+        match = build_exclude_matcher(["src/gen*/"])
+        self.assertTrue(match("src/generated/a.py"))
+        self.assertFalse(match("lib/generated/a.py"))
+        self.assertFalse(match("src/main.py"))
+
+    def test_a_bare_glob_matches_a_directory_at_any_depth(self):
+        match = build_exclude_matcher(["cache*"])
+        self.assertTrue(match("cache1/x"))
+        self.assertTrue(match("a/cache1/x"))
+        self.assertFalse(match("a/b/x"))
+
+    def test_patterns_that_reduce_to_nothing_exclude_nothing(self):
+        match = build_exclude_matcher(["/", "./", "//"])
+        self.assertFalse(match("a/b"))
+
+    def test_excluded_extras_survive_a_delete_in_both_directions(self):
+        kept = {"pkg.egg-info/PKG": (1, 1), ".cache/c": (1, 1)}
+        for direction, local, remote in (("download", kept, {}),
+                                         ("upload", {}, kept)):
+            plan = build_sync_plan(
+                local, remote, direction=direction, delete_extra=True,
+                exclude=["*.egg-info/", ".*/"])
+            self.assertEqual(
+                [a for a in plan if a["action"].startswith("delete")], [],
+                direction)
+
+
+class DownloadSyncLandsEachFileOnceTests(unittest.TestCase):
+    """REGRESSION (a sync that never settles): "a/b" and "a//b" are two keys
+    and one local file; both were planned as downloads onto it, every run."""
+
+    REMOTE = {"a/b": (1, 100.0), "a//b": (2, 100.0)}
+
+    def test_one_key_owns_the_local_file(self):
+        plan = build_sync_plan({}, self.REMOTE, direction="download")
+        self.assertEqual(
+            [a["rel"] for a in plan if a["action"] == "download"], ["a/b"])
+        (skipped,) = [a for a in plan if a["action"] == "skip"]
+        self.assertEqual(skipped["rel"], "a//b")
+        self.assertIn("a/b", skipped["reason"])
+
+    def test_the_second_run_has_nothing_left_to_do(self):
+        plan = build_sync_plan(
+            {"a/b": (1, 100.0)}, self.REMOTE, direction="download",
+            delete_extra=True)
+        self.assertEqual({a["action"] for a in plan}, {"skip"})
+
+    def test_an_upload_is_untouched(self):
+        local = {"a/b": (1, 100.0), "c": (1, 100.0)}
+        plan = build_sync_plan(local, {}, direction="upload")
+        self.assertEqual(sorted(a["rel"] for a in plan
+                                if a["action"] == "upload"), ["a/b", "c"])
+
+
+class RegexInputCannotAbortTests(unittest.TestCase):
+    """REGRESSION (process abort from a keystroke): re raises OverflowError
+    and RecursionError as well as re.error, and the bulk-rename preview
+    recompiles on every character typed. From a Qt slot that is an abort."""
+
+    HOSTILE = ("a{99999999999}", "(" * 5000 + ")" * 5000)
+
+    def test_bulk_rename_reports_it_as_an_invalid_expression(self):
+        for pattern in self.HOSTILE:
+            plan, problems = bulk_rename_plan(
+                [("a.txt", False)], find=pattern, replace="x", regex=True)
+            self.assertEqual(plan, [])
+            self.assertTrue(problems and "Invalid regular expression"
+                            in problems[0], pattern[:20])
+
+    def test_search_reports_it_the_way_its_dialog_expects(self):
+        for pattern in self.HOSTILE:
+            with self.assertRaises(ValueError):
+                build_search_matcher(pattern, regex=True)
+
+
+class SyncPlanTests(unittest.TestCase):
+    def test_quoted_exclude_keeps_spaces(self):
+        """ "My Documents/" was split into "My" and "Documents/", and with
+        delete on the excluded folder was removed as an extra."""
+        self.assertEqual(split_exclude_text('*.tmp, a/ "My Documents/"'),
+                         ["*.tmp", "a/", "My Documents/"])
+        match = build_exclude_matcher('"My Documents/"')
+        self.assertTrue(match("My Documents/x"))
+        self.assertFalse(match("My/x"))
+
+    def test_brackets_without_wildcards_are_literal(self):
+        """ "[old]/" excluded o/, l/ and d/ instead of the folder [old]."""
+        match = build_exclude_matcher(["[old]/", "*.[ch]"])
+        self.assertTrue(match("[old]/a.txt"))
+        self.assertFalse(match("o/a.txt"))
+        self.assertTrue(match("src/x.c"))
+
+    def test_case_only_difference_is_one_file_on_folding_systems(self):
+        """A download mirror fetched "Readme" and deleted "README" -- the
+        same file on APFS/NTFS -- in one run."""
+        with patch.object(sys, "platform", "darwin"):
+            plan = build_sync_plan({"README": (1, 1)}, {"Readme": (1, 1)},
+                                   direction="download", delete_extra=True)
+        self.assertEqual([a["action"] for a in plan], ["skip"])
+
+
+class LandingPathPlanTests(unittest.TestCase):
+    """REGRESSION (data loss): a key the local side writes under another
+    name ("p//x" lands as "x") was downloaded and then deleted as an extra
+    in the same sync."""
+
+    def test_local_form(self):
+        self.assertEqual(local_form("/x"), "x")
+        self.assertEqual(local_form("a\\b"), "a/b")
+        self.assertEqual(local_form("a//./b"), "a/b")
+        self.assertEqual(local_form(""), "")
+
+    def test_a_rewritten_rel_is_neither_deleted_nor_refetched(self):
+        plan = build_sync_plan({"x": (3, 100)}, {"/x": (3, 100)},
+                               direction="download", delete_extra=True)
+        self.assertEqual([a["action"] for a in plan], ["skip"])
+        plan = build_sync_plan({}, {"/x": (3, 100)}, direction="download",
+                               delete_extra=True)
+        self.assertEqual([(a["action"], a["rel"]) for a in plan],
+                         [("download", "/x")])
+
+    def test_upload_is_unchanged(self):
+        plan = build_sync_plan({"x": (1, 0)}, {"/x": (1, 0)}, direction="upload",
+                               delete_extra=True)
+        self.assertEqual(sorted(a["action"] for a in plan),
+                         ["delete_remote", "upload"])

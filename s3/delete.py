@@ -13,7 +13,10 @@ class DeleteMixin:
 
     # Codes a backend answers DeleteObjects with when it has no multi-object
     # delete at all. Every caller falls back to one DeleteObject per key.
-    MULTI_DELETE_UNSUPPORTED_CODES = ("NotImplemented", "MethodNotAllowed")
+    # MissingContentMD5 / InvalidDigest: a backend that still insists on
+    # Content-MD5 and refuses the CRC32 newer botocore sends instead.
+    MULTI_DELETE_UNSUPPORTED_CODES = ("NotImplemented", "MethodNotAllowed",
+                                      "MissingContentMD5", "InvalidDigest")
 
     # How far a delete marker may predate the recorded start of a delete and
     # still be taken as that delete's own. LastModified and the Date header

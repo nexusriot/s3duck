@@ -206,7 +206,8 @@ class ObjectAdminMixin:
                 return name, str(value)
         return "", ""
 
-    def _verify_by_parts(self, path, key, etag, algorithm, log_fn=None):
+    def _verify_by_parts(self, path, key, etag, algorithm, log_fn=None,
+                         version_id=""):
         """
         Settle a multipart digest using the object's real part boundaries.
 
@@ -216,7 +217,8 @@ class ObjectAdminMixin:
         if not key:
             return None
         try:
-            parts = self.get_object_parts(key)
+            # The version that was downloaded, not whatever is current now.
+            parts = self.get_object_parts(key, version_id=version_id or "")
         except Exception as exc:
             if log_fn:
                 log_fn(f"could not read the parts of '{key}': {exc}")
@@ -341,10 +343,33 @@ class ObjectAdminMixin:
         copy_source = {"Bucket": self.bucket, "Key": key, "VersionId": version_id}
 
         def _do():
-            sse = self._sse_args(self._head_for_rewrite(key, version_id))
-            self.client.copy_object(
-                CopySource=copy_source, Bucket=self.bucket, Key=key, **sse
-            )
+            head = self._head_for_rewrite(key, version_id)
+            extra = self._sse_args(head)
+            # CopyObject lands in STANDARD unless told otherwise, so restoring
+            # an IA/Glacier-IR version used to re-tier it silently.
+            storage_class = head.get("StorageClass")
+            if storage_class and storage_class != "STANDARD":
+                extra["StorageClass"] = storage_class
+            try:
+                self.client.copy_object(
+                    CopySource=copy_source, Bucket=self.bucket, Key=key, **extra
+                )
+            except botocore.exceptions.ClientError as exc:
+                size = self._oversized_version_size(exc, head)
+                if not size:
+                    raise
+                # Over the single-copy limit: rebuild it in parts, pinned to
+                # *this* version (not the current one) through its own HEAD.
+                if log_fn:
+                    log_fn(f"Version of '{key}' is over the single-copy "
+                           f"limit; restoring it in parts")
+                create = self._copy_create_args(key, head=head)
+                tagging = self._source_tagging(
+                    self.bucket, key, log_fn=log_fn, version_id=version_id)
+                if tagging:
+                    create["Tagging"] = tagging
+                self._copy_multipart(key, key, size=size, create_args=create,
+                                     source_head=head, log_fn=log_fn)
 
         try:
             _do()
@@ -355,6 +380,22 @@ class ObjectAdminMixin:
                 log_fn(f"Region error restoring version of '{key}': {exc}")
             self.rebind_bucket(log_fn=log_fn)
             _do()
+
+    def _oversized_version_size(self, exc, head) -> int:
+        """
+        The size of a version whose CopyObject was refused for being too big,
+        else 0. Unlike _oversized_copy_source this reads the version's own
+        HEAD, so the current version's size never stands in for it.
+        """
+        response = getattr(exc, "response", None) or {}
+        code = (response.get("Error") or {}).get("Code", "")
+        if code not in self.COPY_TOO_LARGE_CODES or not head:
+            return 0
+        try:
+            size = int(head.get("ContentLength") or 0)
+        except (TypeError, ValueError):
+            return 0
+        return size if size > self.MAX_SINGLE_COPY_BYTES else 0
 
     def refuse_presign_with_sse_c(self):
         """
@@ -784,6 +825,11 @@ class ObjectAdminMixin:
             "cache_control": resp.get("CacheControl", "") or "",
             "content_disposition": resp.get("ContentDisposition", "") or "",
             "content_encoding": resp.get("ContentEncoding", "") or "",
+            # Not editable here, but a REPLACE copy drops whatever it is not
+            # told, so they are carried through to set_object_metadata.
+            "content_language": resp.get("ContentLanguage", "") or "",
+            "expires": resp.get("Expires") or None,
+            "website_redirect": resp.get("WebsiteRedirectLocation", "") or "",
             "storage_class": resp.get("StorageClass") or "STANDARD",
             "metadata": dict(resp.get("Metadata", {}) or {}),
             # Read here so a caller about to rewrite the object can hand it
@@ -794,7 +840,9 @@ class ObjectAdminMixin:
     def set_object_metadata(self, key: str, *, content_type=None,
                             cache_control=None, content_disposition=None,
                             content_encoding=None, metadata=None,
-                            storage_class=None, sse=None, log_fn=None):
+                            storage_class=None, sse=None, log_fn=None,
+                            content_language=None, expires=None,
+                            website_redirect=None):
         """
         Replace an object's system + user metadata via a server-side copy onto
         itself with MetadataDirective=REPLACE. The current storage class is
@@ -824,6 +872,12 @@ class ObjectAdminMixin:
             params["ContentDisposition"] = content_disposition
         if content_encoding:
             params["ContentEncoding"] = content_encoding
+        if content_language:
+            params["ContentLanguage"] = content_language
+        if expires:
+            params["Expires"] = expires
+        if website_redirect:
+            params["WebsiteRedirectLocation"] = website_redirect
         if metadata is not None:
             params["Metadata"] = {str(k): str(v) for k, v in metadata.items()}
         if storage_class and storage_class != "STANDARD":
@@ -893,6 +947,9 @@ class ObjectAdminMixin:
             cache_control=current.get("cache_control"),
             content_disposition=current.get("content_disposition"),
             content_encoding=current.get("content_encoding"),
+            content_language=current.get("content_language"),
+            expires=current.get("expires"),
+            website_redirect=current.get("website_redirect"),
             metadata=current.get("metadata"),
             storage_class=current.get("storage_class"),
             sse=current.get("sse"),

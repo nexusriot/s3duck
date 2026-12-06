@@ -44,6 +44,13 @@ def _to_epoch(v) -> int:
             return int(datetime.strptime(s, fmt).timestamp())
         except Exception:
             pass
+    # A full ISO stamp, offset and all: the branch below cut everything after
+    # the dot -- "+00:00" included -- and read the rest as local time, so
+    # rows with and without a fraction sorted apart by the UTC offset.
+    try:
+        return int(datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp())
+    except Exception:
+        pass
     # If it has microseconds: 2026-02-08 18:59:33.123
     try:
         if "." in s:

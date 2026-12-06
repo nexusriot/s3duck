@@ -9,6 +9,7 @@ import fnmatch
 import os
 import posixpath
 import re
+import sys
 from core.errors import TransferCancelled
 from core.integrity import (
     etag_is_md5, etag_is_opaque, file_matches_etag, normalize_etag,
@@ -26,6 +27,21 @@ SYNC_MTIME_TOLERANCE_SEC = 2.0
 # pane comparison should not sit reading one enormous file for minutes. A
 # file over this is reported "unverified" rather than guessed at either way.
 COMPARE_HASH_LIMIT = 512 * 1024 * 1024
+_EXCLUDE_TOKEN = re.compile(r'"([^"]*)"|\'([^\']*)\'|([^,\s"\']+)')
+
+
+def split_exclude_text(text) -> list:
+    """
+    Patterns typed into one box: separated by commas or whitespace, with a
+    quoted pattern kept whole -- ``"My Documents/"`` is one folder, where the
+    bare split made it "My" and "Documents/" and, with delete on, removed
+    the folder the user had excluded.
+    """
+    return [next(group for group in match.groups() if group is not None)
+            for match in _EXCLUDE_TOKEN.finditer(str(text or ""))
+            if any(match.groups())]
+
+
 def build_exclude_matcher(patterns):
     """
     Compile sync exclude patterns into ``match(rel_path) -> bool``.
@@ -40,7 +56,7 @@ def build_exclude_matcher(patterns):
     and its symptom is the lone "*" excluding absolutely everything.
     """
     if isinstance(patterns, str):
-        patterns = re.split(r"[,\s]+", patterns)
+        patterns = split_exclude_text(patterns)
     cleaned = [p.strip() for p in (patterns or []) if p and p.strip()]
     if not cleaned:
         return lambda _rel: False
@@ -63,6 +79,16 @@ def build_exclude_matcher(patterns):
             continue
         (dir_patterns if is_dir else globs).append(pattern)
 
+    def _fm(text, pattern):
+        # A literal match first: "[old]/" or "Photos [2024]" names a folder,
+        # but as a glob its brackets are a character class matching "o",
+        # "l" or "d" -- and the folder itself was deleted as an extra.
+        if text == pattern:
+            return True
+        if "[" in pattern and "*" not in pattern and "?" not in pattern:
+            return False    # brackets with no wildcard: a name, not a class
+        return fnmatch.fnmatch(text, pattern)
+
     def _match(rel):
         rel = (rel or "").strip("/")
         if not rel:
@@ -72,22 +98,22 @@ def build_exclude_matcher(patterns):
         folder_paths = ["/".join(parts[:end])
                         for end in range(1, len(parts))]
         for pattern in dir_patterns:
-            if fnmatch.fnmatch(rel, pattern):
+            if _fm(rel, pattern):
                 return True
-            if any(fnmatch.fnmatch(path, pattern) for path in folder_paths):
+            if any(_fm(path, pattern) for path in folder_paths):
                 return True
             if "/" not in pattern and any(
-                    fnmatch.fnmatch(folder, pattern) for folder in folders):
+                    _fm(folder, pattern) for folder in folders):
                 return True
         name = parts[-1]
         for pattern in globs:
-            if fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(name, pattern):
+            if _fm(rel, pattern) or _fm(name, pattern):
                 return True
             # a directory matching the pattern also excludes its contents
-            if any(fnmatch.fnmatch(folder, pattern) for folder in folders):
+            if any(_fm(folder, pattern) for folder in folders):
                 return True
             if "/" in pattern and any(
-                    fnmatch.fnmatch(path, pattern) for path in folder_paths):
+                    _fm(path, pattern) for path in folder_paths):
                 return True
         return False
 
@@ -131,9 +157,25 @@ def build_sync_plan(local_entries, remote_entries, *, direction,
     # Where each source rel lands at the destination. Only a download
     # rewrites rels; an upload's key is the local rel verbatim.
     if direction == "download":
-        landing = {rel: local_form(rel) for rel in source}
+        # macOS and Windows volumes fold case by default: "Readme" and
+        # "README" are one local file there. Compared verbatim, a mirror
+        # downloaded "Readme" and deleted "README" -- the same file -- in
+        # one run. The local side is matched case-blind on those systems.
+        if sys.platform in ("darwin", "win32"):
+            def fold(path):
+                return path.casefold()
+        else:
+            def fold(path):
+                return path
+        landing = {rel: fold(local_form(rel)) for rel in source}
+        dest_by_fold = {}
+        for rel in sorted(dest):
+            dest_by_fold.setdefault(fold(rel), rel)
     else:
+        def fold(path):
+            return path
         landing = {rel: rel for rel in source}
+        dest_by_fold = {rel: rel for rel in dest}
     claimed = set(landing.values())
 
     # "a/b" and "a//b" are two keys and one local file. Planned as two
@@ -141,7 +183,7 @@ def build_sync_plan(local_entries, remote_entries, *, direction,
     # won, and -- their sizes differing -- the next run did it again. One
     # key owns the path: the one spelled like it, else the first.
     owner = {}
-    for rel in sorted(source, key=lambda r: (landing[r] != r, r)):
+    for rel in sorted(source, key=lambda r: (landing[r] != fold(r), r)):
         if not is_excluded(rel):
             owner.setdefault(landing[rel], rel)
 
@@ -156,11 +198,11 @@ def build_sync_plan(local_entries, remote_entries, *, direction,
                 "action": "skip", "rel": rel, "size": src_size,
                 "reason": f"same local file as '{owner[target]}'"})
             continue
-        if target not in dest:
+        if target not in dest_by_fold:
             actions.append({"action": transfer, "rel": rel,
                             "size": src_size, "reason": "missing at destination"})
             continue
-        dst_size, dst_mtime = dest[target]
+        dst_size, dst_mtime = dest[dest_by_fold[target]]
         if int(src_size) != int(dst_size):
             actions.append({"action": transfer, "rel": rel,
                             "size": src_size, "reason": "size differs"})
@@ -172,7 +214,7 @@ def build_sync_plan(local_entries, remote_entries, *, direction,
                             "size": src_size, "reason": "up to date"})
 
     for rel in sorted(dest):
-        if rel in claimed or is_excluded(rel):
+        if fold(rel) in claimed or is_excluded(rel):
             continue
         size = dest[rel][0]
         if delete_extra:

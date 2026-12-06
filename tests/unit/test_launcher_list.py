@@ -13,6 +13,7 @@ from s3duck import (
 from settings import SettingsWindow
 from tests.support import _ensure_qapp
 from unittest.mock import patch
+from core.profile import profile_name_problem, safe_profile_name
 
 
 def _item(name, url="https://s3.amazonaws.com", region="us-east-1", bucket=""):
@@ -278,6 +279,78 @@ class ProfileStateLifecycleTests(unittest.TestCase):
             self.assertTrue(win.eventFilter(win.listWidget, event))
         self.assertEqual(chosen, [True])
         sort.assert_called_once()
+
+
+class ProfileNameTests(unittest.TestCase):
+    """REGRESSION (another profile's state erased): a name is a path
+    segment in the settings file, so removing "pending_queue/team" removed
+    "pending_queue/team/prod" with it."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._app = _ensure_qapp()
+
+    def test_separators_are_refused_and_replaced(self):
+        self.assertEqual(profile_name_problem("prod"), "")
+        self.assertTrue(profile_name_problem("team/prod"))
+        self.assertTrue(profile_name_problem("team\\prod"))
+        self.assertTrue(profile_name_problem("  "))
+        self.assertEqual(safe_profile_name(" team/prod\\x "), "team_prod_x")
+
+    def _ok_enabled(self, dialog):
+        return dialog.buttonBox.button(
+            QDialogButtonBox.StandardButton.Ok).isEnabled()
+
+    def _filled(self, name, **kwargs):
+        dialog = SettingsWindow(**kwargs)
+        self.addCleanup(dialog.close)
+        dialog.urlLineEdit.setText("https://s3.example.com")
+        dialog.accessKeyEdit.setText("AK")
+        dialog.secretKeyEdit.setText("SK")
+        dialog.nameLineEdit.setText(name)
+        return dialog
+
+    def test_the_dialog_refuses_a_new_name_with_a_separator(self):
+        self.assertTrue(self._ok_enabled(self._filled("prod")))
+        dialog = self._filled("team/prod")
+        self.assertFalse(self._ok_enabled(dialog))
+        self.assertIn("/", dialog.nameLineEdit.toolTip())
+
+    def test_a_name_saved_before_the_rule_stays_editable(self):
+        legacy = ("team/prod", "https://s3.example.com", "", "", "AK", "SK",
+                  "false", "true", "", "false")
+        dialog = SettingsWindow(settings=legacy)
+        self.addCleanup(dialog.close)
+        self.assertTrue(self._ok_enabled(dialog))
+
+
+class LauncherFilteredLocationTests(unittest.TestCase):
+    """REGRESSION (wrong account): a location request with a filter on
+    started the profile at items[list row] instead of the highlighted one."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._app = _ensure_qapp()
+
+    def test_the_highlighted_profile_is_the_one_started(self):
+        win = s3duck.Profiles()
+        win.settings = QSettings("s3duck-tests-review2", "s3duck-tests-review2")
+        win.settings.clear()
+        self.addCleanup(win.settings.clear)
+        self.addCleanup(win.close)
+        win.items = [SettingsItem(n, "https://s3.amazonaws.com", "us-east-1",
+                                  "", b"", b"", "false", "false", b"", "false")
+                     for n in ("alpha", "beta", "prod-eu")]
+        win.populate_list()
+        win.filterEdit.setText("prod")
+        win.listWidget.setCurrentRow(0)
+        started = []
+        with patch.object(s3duck.Profiles, "onStart",
+                          lambda self_: started.append(
+                              self_.items[self_._current_item_index()].name)):
+            win.open_location_request("s3://bucket/")
+        self.assertEqual(started, ["prod-eu"])
+
 
 
 if __name__ == "__main__":

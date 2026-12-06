@@ -364,9 +364,20 @@ class GuiServerCase(unittest.TestCase):
                 return QMessageBox.StandardButton.Ok
             return handler
 
+        kinds = {QMessageBox.Icon.Critical: "critical",
+                 QMessageBox.Icon.Warning: "warning",
+                 QMessageBox.Icon.Information: "information"}
+
+        def record_open(box, *a, **kw):
+            # A non-modal box (the transfer-failure one) is opened, not
+            # exec'd through the static helpers.
+            seen.append((kinds.get(box.icon(), "other"), box.windowTitle(),
+                         box.text()))
+
         with patch.object(QMessageBox, "critical", record("critical")), \
                 patch.object(QMessageBox, "warning", record("warning")), \
-                patch.object(QMessageBox, "information", record("information")):
+                patch.object(QMessageBox, "information", record("information")), \
+                patch.object(QMessageBox, "open", record_open):
             yield seen
 
 

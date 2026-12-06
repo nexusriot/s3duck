@@ -8,7 +8,7 @@ import time
 from PyQt6.QtCore import QThread, QTimer, Qt, pyqtSlot
 from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox, QSystemTrayIcon
 from core.formatting import format_completion_notification
-from core.job_footprint import EXCLUSIVE, job_footprint, runnable
+from core.job_footprint import EXCLUSIVE, job_footprint, runnable, wait_reasons
 from core.locations import CROSS_PROFILE_METHODS
 from core.queue_state import (
     ITEM_RESUMABLE_METHODS, describe_pending, parse_pending, remaining_job,
@@ -43,6 +43,9 @@ _PROGRESS_PREFIX = {
 
 class TransferQueueMixin:
     """The transfer queue: what is running, what is waiting, what failed."""
+
+    # How soon finished rows are written down after a worker reports one.
+    PERSIST_DONE_INTERVAL_MS = 2000
 
     def _transfer_origin(self):
         """
@@ -128,7 +131,29 @@ class TransferQueueMixin:
         entry.bytes_done = max(0, int(done))
         entry.bytes_total = max(0, int(total))
         progress = self.__dict__.setdefault("_bar_progress", {})
-        progress[entry.entry_id] = (entry.bytes_done, entry.bytes_total)
+        # A resumed job reports from zero again; what its earlier run moved
+        # is kept underneath it (frozen by _freeze_bar_slot) so the bar does
+        # not jump backwards. A fresh bar has no slot and no base.
+        base = (getattr(entry, "_bar_base", 0)
+                if entry.entry_id in progress else 0)
+        entry._bar_base = base
+        progress[entry.entry_id] = (base + entry.bytes_done,
+                                    base + entry.bytes_total)
+        self._smooth_done = sum(d for d, _t in progress.values())
+        self._smooth_total = max(1, sum(t for _d, t in progress.values()))
+
+    def _freeze_bar_slot(self, entry):
+        """
+        A job that stopped (done, failed, cancelled or paused) while others
+        still own the bar: its unsent bytes leave the total, so the bar and
+        the ETA stop counting work that will never happen.
+        """
+        progress = self.__dict__.setdefault("_bar_progress", {})
+        if entry.entry_id not in progress:
+            return
+        done, _total = progress[entry.entry_id]
+        progress[entry.entry_id] = (done, done)
+        entry._bar_base = done
         self._smooth_done = sum(d for d, _t in progress.values())
         self._smooth_total = max(1, sum(t for _d, t in progress.values()))
 
@@ -402,7 +427,8 @@ class TransferQueueMixin:
 
         worker.error.connect(_record_error)
         worker.details.connect(_record_details)
-        worker.item_done.connect(entry.done_items.add)
+        worker.item_done.connect(
+            lambda index, _entry=entry: self._on_item_done(_entry, index))
 
         def _other_byte_jobs():
             return [e for e in self._running_entries()
@@ -432,6 +458,7 @@ class TransferQueueMixin:
             others = _other_byte_jobs()
             if others:
                 # Someone else still owns the bar.
+                self._freeze_bar_slot(entry)
                 self._status_prefix = self._bar_prefix(others)
                 return
             try:
@@ -482,6 +509,11 @@ class TransferQueueMixin:
                 self.invalidate_listing_cache()
             if self._closing:
                 return
+            if entry.pause_requested and not cancelled and not entry.error:
+                # The pause arrived too late to stop anything: the worker
+                # ran to the end. That is a finished job, not a parked one;
+                # parking it re-ran a completed move on Resume.
+                entry.pause_requested = False
             if entry.pause_requested:
                 # Not an outcome: the job is parked, keeps its queue row and
                 # is not written to history until it really ends. Also when
@@ -601,6 +633,7 @@ class TransferQueueMixin:
         running = self._running_entries()
         if not running and self.transfers_active():
             # A transfer this queue does not track holds the slot.
+            self._refresh_wait_reasons(outside=True)
             return 0
         for entry in self._transfer_queue:
             if getattr(entry, "footprint", None) is None:
@@ -610,7 +643,72 @@ class TransferQueueMixin:
         for entry in chosen:
             self._transfer_queue.remove(entry)
             self._start_transfer(entry)
+        self._refresh_wait_reasons()
         return len(chosen)
+
+    def _refresh_wait_reasons(self, outside=False):
+        """Tell each waiting row what it waits for (core.job_footprint)."""
+        panel = getattr(self, "_queue_panel", None)
+        show = getattr(panel, "set_wait_reason", None)
+        if outside:
+            reasons = {id(e): "waits for a transfer started outside the queue"
+                       for e in self._transfer_queue}
+        else:
+            reasons = wait_reasons(self._transfer_queue,
+                                   self._running_entries(),
+                                   self.max_parallel_jobs())
+        for entry in self._queue_entries.values():
+            queued = getattr(entry, "status", "") == "queued"
+            text = reasons.get(id(entry), "") if queued else ""
+            entry.wait_reason = text
+            if show is not None:
+                show(entry.entry_id, text)
+
+    def move_queued_entry(self, entry_id, where):
+        """
+        Reorder a waiting job: *where* is "first" (Run next), "up", "down"
+        or "last". Order decides which of two conflicting jobs runs first
+        and who gets a free slot; running jobs are not affected.
+        """
+        queue = self._transfer_queue
+        index = next((i for i, e in enumerate(queue)
+                      if e.entry_id == int(entry_id)), None)
+        if index is None:
+            return False
+        target = {"first": 0, "up": index - 1, "down": index + 1,
+                  "last": len(queue) - 1}.get(where)
+        if target is None:
+            return False
+        target = max(0, min(len(queue) - 1, target))
+        if target == index:
+            return False
+        entry = queue.pop(index)
+        queue.insert(target, entry)
+        self._queue_panel.sync_queued_order([e.entry_id for e in queue])
+        if where == "first":
+            self.log(f"run next: {entry.label}")
+        self._schedule_queue()
+        self._persist_queue()
+        return True
+
+    def _on_item_done(self, entry, index):
+        """
+        Record a finished row and write the queue down soon after.
+
+        Throttled: a 10 000-file upload reports every file, and the queue is
+        one settings value. Without this a crash mid-job lost the record of
+        everything finished since the job started, and a restore redid it.
+        """
+        entry.done_items.add(index)
+        timer = getattr(self, "_persist_soon_timer", None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(self.PERSIST_DONE_INTERVAL_MS)
+            timer.timeout.connect(self._persist_queue)
+            self._persist_soon_timer = timer
+        if not timer.isActive():
+            timer.start()
 
     def _queue_start_next(self):
         self._schedule_queue()
@@ -785,7 +883,9 @@ class TransferQueueMixin:
         """
         if self._closing:
             return
-        records, skipped = serialize_pending(self._queue_entries.values())
+        records, skipped = serialize_pending(
+            self._queue_entries.values(),
+            order=[e.entry_id for e in self._transfer_queue])
         # The last session's jobs stay written down until the user answers
         # the restore bar. Writing only the live queue erased them the moment
         # any job of this session started, finished or was cancelled.
@@ -1205,6 +1305,9 @@ class TransferQueueMixin:
         self.statusBar().showMessage("Canceling…", 2000)
 
         for entry in running:
+            # A Cancel pressed while it was pausing is still a Cancel (as the
+            # per-row cancel already says): parked, it came back next session.
+            entry.pause_requested = False
             try:
                 if entry.worker is not None:
                     entry.worker.cancel()
@@ -1226,7 +1329,25 @@ class TransferQueueMixin:
     @pyqtSlot(str)
     def _on_transfer_error(self, msg: str):
         self.statusBar().showMessage(f"Transfer failed: {msg}", 6000)
-        QMessageBox.critical(self, "Transfer failed", msg)
+        # One non-modal box for however many jobs fail: with several running
+        # when the network drops, a modal box per failure stacked nested
+        # event loops and kept Pause/Cancel out of reach until all closed.
+        box = getattr(self, "_transfer_error_box", None)
+        try:
+            if box is not None and box.isVisible():
+                count = int(box.property("failures") or 1) + 1
+                box.setProperty("failures", count)
+                box.setText(f"{count} transfers failed. Latest:")
+                box.setInformativeText(msg)
+                return
+        except RuntimeError:
+            pass    # the previous box was deleted on close
+        box = QMessageBox(QMessageBox.Icon.Critical, "Transfer failed", msg,
+                          QMessageBox.StandardButton.Ok, self)
+        box.setProperty("failures", 1)
+        box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self._transfer_error_box = box
+        box.open()
 
     def _download_target(self, entry):
         """The local path an entry writes to — a file, or a folder's root."""

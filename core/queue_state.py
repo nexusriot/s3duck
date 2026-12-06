@@ -62,9 +62,14 @@ def _jsonable(job):
         return None
 
 
-def serialize_pending(entries, limit=PENDING_JOB_LIMIT):
+def serialize_pending(entries, limit=PENDING_JOB_LIMIT, order=None):
     """
     ``(records, skipped)`` for every unfinished entry, oldest first.
+
+    *order* lists the waiting entries' ids in queue order: a job the user
+    moved up (Run next) is written down, and so restored, in its new place.
+    Entries it does not name keep their age order, ahead of the listed ones
+    (a running job was started before anything still waiting).
 
     ``entries`` are objects with the ``_QEntry`` attributes. Each record holds
     what a restore needs and nothing that names a live object; ``skipped``
@@ -73,7 +78,13 @@ def serialize_pending(entries, limit=PENDING_JOB_LIMIT):
     say so rather than lose them quietly.
     """
     records, skipped = [], []
-    for entry in sorted(entries, key=lambda e: e.entry_id):
+    rank = {eid: pos for pos, eid in enumerate(order or ())}
+
+    def _key(e):
+        pos = rank.get(e.entry_id)
+        return (0, e.entry_id, 0) if pos is None else (1, pos, e.entry_id)
+
+    for entry in sorted(entries, key=_key):
         status = getattr(entry, "status", "")
         if status not in PENDING_STATUSES:
             continue

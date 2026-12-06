@@ -1,7 +1,7 @@
 # S3 Duck 🦆 — Roadmap
 
 Prioritized backlog of planned work. Shipped features live in
-[README.md](README.md); this file tracks what is *not* built yet, plus known
+[README.md](README.md) (in detail: [docs/DESIGN.md](docs/DESIGN.md)); this file tracks what is *not* built yet, plus known
 limitations worth fixing. Items move up or down based on review findings.
 
 ## Tier 1 — high value
@@ -24,11 +24,11 @@ queue that survives a restart, and audio/video preview.
 
 Found in the deep review round and left for a decision rather than fixed:
 
-- **Metadata edit and "Fix Content-Type" drop Content-Language and
-  Expires** — the REPLACE copy re-sends four content headers
-  (`s3/object_admin.py`, `set_object_metadata`).
-- **Promoting an old version lands in STANDARD** and cannot handle one over
-  5 GiB (`make_version_current`).
+- **A strict local scan skips symlinked folders silently** — a sync with
+  "delete extras" then plans deletes for whatever sits under that folder's
+  name in the bucket (put there earlier by a tool that follows links).
+  Raising, following the link, or keeping the planner off that prefix are
+  all behaviour changes worth deciding deliberately (`utils.scan_local_tree`).
 - **Server text is shown as rich text** — an error message or imported
   profile name containing markup is rendered by `QMessageBox` and tooltips;
   dialogs that show service text should set `PlainText`.
@@ -288,9 +288,9 @@ forms and SSE-C landed in 0.27.0. What is left:
   never written down.
 - The QR code is offered for download links only: an upload link or form
   needs a file a phone camera cannot attach.
-- A point-in-time restore copies each old version back with a plain
-  CopyObject, so an object over 5 GiB cannot be restored that way yet, and
-  the restored copy takes the bucket's default storage class.
+- A point-in-time restore copies each old version back onto its key; one
+  over 5 GiB is rebuilt in parts from that version, and the copy keeps the
+  version's storage class and encryption.
 - MinIO stalls for about 30 seconds on a write into a versioned prefix that
   already holds a folder-marker object. That is the server, not this app;
   the end-to-end suite orders its fixtures around it.

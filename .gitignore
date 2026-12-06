@@ -1,6 +1,7 @@
 # Python
 .venv/
 __pycache__/
+*.py[cod]
 .pytest_cache/
 
 # Editors and tooling
@@ -10,7 +11,7 @@ __pycache__/
 # Claude Code's per-user settings (the shared .claude/settings.json is not
 # ignored, so a team-wide one can still be committed)
 .claude/settings.local.json
-# Finder writes one into every folder it opens; the .pkg/.dmg build on macOS
+# Finder writes one into every folder it opens (e.g. during the macOS .pkg/.dmg build)
 .DS_Store
 
 # Build output: build_*.sh, `make deb` and `make win` all write here

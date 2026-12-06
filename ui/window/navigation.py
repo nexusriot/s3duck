@@ -5,7 +5,7 @@ from PyQt6.QtCore import (
     QItemSelectionModel, QModelIndex, QThread, QTimer, Qt, pyqtSlot,
 )
 from PyQt6.QtGui import QIcon
-from PyQt6.QtWidgets import QInputDialog, QMessageBox
+from PyQt6.QtWidgets import QApplication, QInputDialog, QMessageBox
 from core.formatting import _listing_summary
 from core.locations import parse_location, serialize_location
 from core.listing_cache import ListingCache
@@ -407,6 +407,10 @@ class NavigationMixin:
                 "Transfers active — navigation is disabled", 2000)
             return
 
+        # A listing still in flight belongs to the location being left; if
+        # it landed now it would be written onto whichever tab is current.
+        self._nav_seq += 1
+        self._nav_in_flight = False
         self.listview.setEnabled(False)
         self.statusBar().showMessage(f"Opening bucket '{name}'…", 0)
 
@@ -524,6 +528,16 @@ class NavigationMixin:
         prefix = self.data_model.current_folder or ""
         self._nav_cache_key = self._listing_cache_key(bucket, prefix)
 
+        # Read before the listing is disabled (which moves focus away): only
+        # a navigation that started with the focus on the listing, or outside
+        # every other widget of this window, gives it back on landing.
+        try:
+            focused = QApplication.focusWidget()
+            self._nav_return_focus = (
+                focused is None or focused is self.listview
+                or not self.isAncestorOf(focused))
+        except Exception:
+            self._nav_return_focus = True
         self.listview.setEnabled(False)
         # Until this listing lands, the rows on screen belong to where the
         # model WAS; listing_settled() refuses selection actions meanwhile.
@@ -619,13 +633,14 @@ class NavigationMixin:
         self._hide_loading()
         self.listview.setEnabled(True)
 
+        # No activateWindow()/raise_() here: a background refresh (a job
+        # finishing, a watch pass) popped the window over other apps. Focus
+        # returns to the listing only when nothing else in this window holds
+        # it -- taking it from the second pane made F5/F6 act on the main
+        # pane's selection instead of the one the user had just made.
         try:
-            self.activateWindow()
-            self.raise_()
-        except Exception:
-            pass
-        try:
-            self.listview.setFocus(Qt.FocusReason.OtherFocusReason)
+            if getattr(self, "_nav_return_focus", True):
+                self.listview.setFocus(Qt.FocusReason.OtherFocusReason)
         except Exception:
             pass
 

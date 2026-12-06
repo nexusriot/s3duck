@@ -12,13 +12,16 @@ import main_window
 import os
 import sys
 import threading
+import time
 import types
+import unittest
+from PyQt6.QtCore import QSettings
 from PyQt6.QtGui import QIconEngine, QPixmap
 from PyQt6.QtWidgets import QApplication
 from core.profile import ProfileSettings
 from datetime import datetime, timezone
 from model import FSObjectType, Item, Model, ReadOnlyError
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -638,6 +641,8 @@ def _client_error(code, status=400, op="PutObject"):
     return botocore.exceptions.ClientError(
         {"Error": {"Code": code, "Message": code},
          "ResponseMetadata": {"HTTPStatusCode": status}}, op)
+
+
 class _FakeSyncModel:
     bucket = "b"
 
@@ -870,3 +875,36 @@ class _DocumentClient(FakeS3Client):
     def put_bucket_accelerate_configuration(self, **kw):
         self.calls.append(("put_bucket_accelerate_configuration", kw))
         return {}
+
+
+def _pump(app, predicate, timeout=5):
+    """Process events until predicate() holds or timeout; return its value."""
+    deadline = time.monotonic() + timeout
+    while not predicate() and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.005)
+    app.processEvents()
+    return predicate()
+
+
+class _StubWindowCase(unittest.TestCase):
+    """A MainWindow over _StubModel, with a scratch QSettings per test."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = _ensure_qapp()
+
+    def setUp(self):
+        self.settings = QSettings("s3duck-tests-deep", "s3duck-tests-deep")
+        self.settings.clear()
+        self.addCleanup(self.settings.clear)
+
+    def _window(self, **kw):
+        with patch.object(main_window, "DataModel", _StubModel):
+            win = make_main_window(PROJECT_ROOT, self.settings, **kw)
+        self.addCleanup(win.close)
+        win.data_model.bucket = "bkt"
+        return win
+
+    def _pump(self, pred, timeout=5):
+        return _pump(self.app, pred, timeout)

@@ -10,6 +10,7 @@ from model import FSObjectType
 import s3duck_cli
 from s3duck_cli import EXIT_FAILED, EXIT_OK, EXIT_USAGE, main
 from utils import Crypto, set_session_key
+import shutil
 
 
 class _FakeModel:
@@ -217,6 +218,141 @@ class CliProfileTests(unittest.TestCase):
         self.assertEqual(code, EXIT_OK)
         self.assertIn("prod\thttp://minio:9000\teu-west-1\t[read-only]",
                       out.getvalue())
+
+
+class CliSyncAndCopyTests(unittest.TestCase):
+    """REGRESSIONS in s3duck-cli, the form of the app that runs unattended:
+    a recursive download of a prefix that does not exist exited 0, and the
+    download containment check was applied to uploads and remote deletes."""
+
+    class _Model:
+        def __init__(self, tree=None):
+            self.tree = dict(tree or {})
+            self.uploaded, self.deleted = [], []
+            self.bucket = ""
+
+        def enter_bucket(self, _bucket, **_kw):
+            return None
+
+        def list_tree(self, _prefix, **_kw):
+            return dict(self.tree)
+
+        def upload_file(self, path, key, **_kw):
+            self.uploaded.append((path, key))
+
+        def delete(self, key, **_kw):
+            self.deleted.append(key)
+
+        def download_file(self, *_a, **_kw):
+            raise AssertionError("nothing to download in these tests")
+
+    def _run(self, argv, model):
+        out, err = io.StringIO(), io.StringIO()
+
+        def factory(bucket):
+            model.bucket = bucket
+            return model
+
+        code = s3duck_cli.main(argv, out=out, err=err, model_factory=factory)
+        return code, out.getvalue(), err.getvalue()
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+
+    def test_a_recursive_download_of_nothing_is_a_failure(self):
+        dst = os.path.join(self.dir, "out")
+        code, _out, err = self._run(
+            ["--endpoint", "http://x", "cp", "-r", "s3://b/typo", dst],
+            self._Model())
+        self.assertEqual(code, s3duck_cli.EXIT_FAILED)
+        self.assertIn("nothing found under s3://b/typo/", err)
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "needs symlinks")
+    def test_a_symlinked_source_file_is_uploaded_by_sync(self):
+        src = os.path.join(self.dir, "src")
+        os.makedirs(src)
+        real = os.path.join(self.dir, "real.txt")
+        with open(real, "w") as handle:
+            handle.write("data")
+        os.symlink(real, os.path.join(src, "link.txt"))
+        model = self._Model()
+        code, _out, err = self._run(
+            ["--endpoint", "http://x", "sync", src, "s3://b/p/"], model)
+        self.assertEqual(err, "")
+        self.assertEqual(code, s3duck_cli.EXIT_OK)
+        self.assertEqual([key for _p, key in model.uploaded], ["p/link.txt"])
+
+    def test_a_remote_extra_with_an_unsafe_name_is_still_deleted(self):
+        src = os.path.join(self.dir, "src")
+        os.makedirs(src)
+        model = self._Model({"../escape.txt": (1, 1.0)})
+        code, _out, err = self._run(
+            ["--endpoint", "http://x", "sync", "--delete", "--force",
+             src, "s3://b/p/"], model)
+        self.assertEqual(err, "")
+        self.assertEqual(code, s3duck_cli.EXIT_OK)
+        self.assertEqual(model.deleted, ["p/../escape.txt"])
+
+
+class CliGuardTests(unittest.TestCase):
+    """REGRESSION (data loss): an unattended `sync --delete` against a
+    typo'd prefix or an unmounted folder deleted the whole destination and
+    exited 0; and an exclude containing a space was split in two."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def _run(self, model, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        code = s3duck_cli.main(["--endpoint", "http://x", *argv], out=out,
+                               err=err, model_factory=lambda bucket: model)
+        return code, out.getvalue(), err.getvalue()
+
+    def _local(self, count):
+        for i in range(count):
+            with open(os.path.join(self.tmp.name, f"f{i}.txt"), "wb") as handle:
+                handle.write(b"x")
+
+    def test_a_mass_local_delete_is_refused(self):
+        self._local(50)
+        code, _out, err = self._run(_FakeModel(), "sync", "--delete",
+                                    "s3://b/typo/", self.tmp.name)
+        self.assertEqual(code, 1)
+        self.assertIn("refusing to delete 50 of 50", err)
+        self.assertEqual(len(os.listdir(self.tmp.name)), 50)
+
+    def test_a_mass_remote_delete_is_refused_and_force_overrides(self):
+        empty = os.path.join(self.tmp.name, "mnt")
+        os.makedirs(empty)
+        model = _FakeModel({f"p/{i}": b"x" for i in range(20)})
+        code, _out, _err = self._run(model, "sync", "--delete", empty, "s3://b/p/")
+        self.assertEqual(code, 1)
+        self.assertEqual(len(model.objects), 20)
+        code, _out, _err = self._run(model, "sync", "--delete", "--force",
+                                     empty, "s3://b/p/")
+        self.assertEqual(code, 0)
+        self.assertEqual(model.objects, {})
+
+    def test_a_dry_run_is_never_refused(self):
+        self._local(50)
+        code, out, _ = self._run(_FakeModel(), "sync", "--delete", "--dry-run",
+                                 "s3://b/typo/", self.tmp.name)
+        self.assertEqual(code, 0)
+        self.assertEqual(out.count("delete_local\t"), 50)
+
+    def test_an_exclude_with_a_space_stays_one_pattern(self):
+        folder = os.path.join(self.tmp.name, "My Documents")
+        os.makedirs(folder)
+        with open(os.path.join(folder, "keep.txt"), "wb") as handle:
+            handle.write(b"k")
+        code, out, _ = self._run(_FakeModel({"p/other": b"o"}), "sync",
+                                 "--delete", "--dry-run", "--exclude",
+                                 "My Documents/", "s3://b/p/", self.tmp.name)
+        self.assertEqual(code, 0)
+        self.assertNotIn("My Documents/keep.txt", out)
+
 
 
 if __name__ == "__main__":

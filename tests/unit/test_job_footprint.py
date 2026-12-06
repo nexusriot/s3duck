@@ -5,8 +5,17 @@ import types
 import unittest
 
 from core.job_footprint import (
-    EXCLUSIVE, MAX_SPANS, conflicts, job_footprint, runnable,
+    _norm_local,
+    conflicts,
+    EXCLUSIVE,
+    job_footprint,
+    MAX_SPANS,
+    overlap,
+    runnable,
+    wait_reasons,
 )
+import sys
+from unittest.mock import patch
 
 
 def _fp(method, job, bucket="bkt", **kw):
@@ -171,6 +180,75 @@ class RunnableTests(unittest.TestCase):
     def test_with_nothing_running_the_head_always_starts(self):
         q = [_entry(EXCLUSIVE), _entry(_fp("delete", ["y/"]))]
         self.assertEqual(runnable(q, [], 4), q[:1])
+
+
+class FootprintPathTests(unittest.TestCase):
+    def test_case_folding_on_case_insensitive_platforms(self):
+        """normcase is a no-op on macOS, so Report.pdf and report.pdf ran
+        side by side into the same file."""
+        with patch.object(sys, "platform", "darwin"):
+            self.assertEqual(_norm_local("/tmp/Report.pdf"),
+                             _norm_local("/tmp/report.pdf"))
+
+
+def _job(label, keys, method="delete", bucket="b"):
+    return types.SimpleNamespace(
+        label=label, footprint=job_footprint(method, keys, bucket))
+
+
+class WaitReasonTests(unittest.TestCase):
+
+    def test_overlap_names_the_shared_prefix(self):
+        a = job_footprint("delete", ["photos/1.jpg"], "b")
+        b = job_footprint("delete", ["photos"], "b")
+        self.assertEqual(overlap(a, b), ("remote", "b/photos"))
+        c = job_footprint("delete", ["logs/x"], "b")
+        self.assertIsNone(overlap(a, c))
+        self.assertEqual(overlap(EXCLUSIVE, c), ("exclusive", None))
+
+    def test_a_conflicting_job_names_what_it_waits_for(self):
+        running = _job("Delete 1 item(s)", ["photos/1.jpg"])
+        waiting = _job("Delete photos", ["photos"])
+        reasons = wait_reasons([waiting], [running], 4)
+        self.assertIn("Delete 1 item(s)", reasons[id(waiting)])
+        self.assertIn("b/photos", reasons[id(waiting)])
+
+    def test_a_job_about_to_start_has_no_reason(self):
+        waiting = _job("x", ["logs/"])
+        self.assertEqual(wait_reasons([waiting], [], 2), {})
+
+    def test_full_slots_are_the_reason_when_nothing_conflicts(self):
+        running = [_job("a", ["a/"]), _job("b", ["b/"])]
+        waiting = _job("c", ["c/"])
+        text = wait_reasons([waiting], running, 2)[id(waiting)]
+        self.assertIn("free slot", text)
+        self.assertIn("2 of 2", text)
+
+    def test_a_job_behind_a_conflicting_queued_job_says_so(self):
+        # Slot limit 1 is taken; the first waiter waits for the slot, the
+        # second for the first (same keys), in queue order.
+        running = [_job("r", ["r/"])]
+        first = _job("first", ["p/"])
+        second = _job("second", ["p/q"])
+        reasons = wait_reasons([first, second], running, 1)
+        self.assertIn("free slot", reasons[id(first)])
+        self.assertIn("“first”", reasons[id(second)])
+
+    def test_reasons_agree_with_the_scheduler(self):
+        running = [_job("r", ["a/"])]
+        queued = [_job("1", ["a/x"]), _job("2", ["b/"]), _job("3", ["c/"]),
+                  _job("4", ["b/z"])]
+        started = {id(e) for e in runnable(queued, running, 3)}
+        reasons = wait_reasons(queued, running, 3)
+        for entry in queued:
+            self.assertNotEqual(id(entry) in started, id(entry) in reasons,
+                                entry.label)
+
+    def test_exclusive_job_is_explained(self):
+        running = [types.SimpleNamespace(label="cross", footprint=EXCLUSIVE)]
+        waiting = _job("w", ["x/"])
+        self.assertIn("runs alone", wait_reasons([waiting], running, 4)[id(waiting)])
+
 
 
 if __name__ == "__main__":

@@ -220,6 +220,11 @@ class ExternalEditMixin:
             return ""
 
     def _resolve_edit_conflict(self, path, state, now):
+        # Busy while the prompt is open: a further save from the editor
+        # would otherwise upload again, be refused again and open a second,
+        # nested prompt whose answer changes state["key"] under this one.
+        state["busy"] = True
+        key = state["key"]
         box = QMessageBox(self)
         box.setWindowTitle("Edit in external app")
         box.setIcon(QMessageBox.Icon.Warning)
@@ -228,19 +233,25 @@ class ExternalEditMixin:
         overwrite = box.addButton("Overwrite", QMessageBox.ButtonRole.DestructiveRole)
         copy = box.addButton("Save as a copy", QMessageBox.ButtonRole.AcceptRole)
         box.addButton("Not now", QMessageBox.ButtonRole.RejectRole)
-        box.exec()
+        try:
+            box.exec()
+        finally:
+            state["busy"] = False
         clicked = box.clickedButton()
         if clicked is overwrite:
-            self._upload_edit(path, state, now, if_match="")
+            self._upload_edit(path, state, now, if_match="", key=key)
         elif clicked is copy:
-            target = conflict_copy_key(state["key"])
+            target = conflict_copy_key(key)
             state["key"] = target
             state["etag"] = ""
             self._upload_edit(path, state, now, if_match="", key=target)
         else:
             # These bytes were refused once; only a further save asks again.
             state["seen"] = now
-            self.log(f"external edit of {state['key']} kept local only")
+            self.log(f"external edit of {key} kept local only")
+        if path in self._edit_pending:
+            # A save made while the prompt was open was held back by "busy".
+            self._edit_timer.start(self.EXTERNAL_EDIT_SETTLE_MS)
 
     def stop_external_edits(self, ask=True):
         """

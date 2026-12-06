@@ -378,6 +378,9 @@ class DownloadMixin:
         for the object's real part boundaries; only when that is unavailable
         too does this report "not comparable" and pass.
         """
+        version_id = str((head or {}).get("VersionId") or "")
+        if version_id == "null":
+            version_id = ""
         algorithm, expected = self.stored_checksum(head)
         if algorithm and algorithm not in CHECKSUM_DIGESTS:
             # Stored with an algorithm this build cannot reproduce. Falling
@@ -396,7 +399,8 @@ class DownloadMixin:
         if algorithm and expected:
             if self.checksum_is_composite(expected):
                 verdict = self._verify_by_parts(
-                    path, key, comparable_etag, algorithm, log_fn=log_fn)
+                    path, key, comparable_etag, algorithm, log_fn=log_fn,
+                    version_id=version_id)
                 if verdict is not None:
                     return verdict
                 if log_fn:
@@ -425,7 +429,8 @@ class DownloadMixin:
                        f"MD5): {path}")
             return True
         if not self.etag_is_md5(etag):
-            verdict = self._verify_by_parts(path, key, etag, "", log_fn=log_fn)
+            verdict = self._verify_by_parts(path, key, etag, "", log_fn=log_fn,
+                                            version_id=version_id)
             if verdict is not None:
                 return verdict
             if log_fn:
@@ -576,6 +581,10 @@ class DownloadMixin:
                     handle.seek(start)
                     handle.write(data)
                     handle.flush()
+                    # On disk before the sidecar says so: after a crash a
+                    # chunk marked done but still zeros would be skipped on
+                    # resume and renamed into place as a "success".
+                    os.fsync(handle.fileno())
                     done.add(index)
                     _save_meta()
                     transferred += len(data)

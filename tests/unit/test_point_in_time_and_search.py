@@ -14,14 +14,20 @@ from core.point_in_time import (
     summarize_point_in_time,
 )
 from core.search import content_type_matches, parse_tag_filter, tags_match
-from model import FSObjectType
+from model import FSObjectType, TransferCancelled
 from tests.support import (
-    PROJECT_ROOT, _StubModel, _ensure_qapp, make_main_window, make_model,
+    _ensure_qapp,
+    _pump,
+    _StubModel,
+    make_main_window,
+    make_model,
+    PROJECT_ROOT,
 )
 from ui.dialogs.point_in_time import PointInTimeDialog
 from ui.dialogs.search import SearchDialog
 from unittest.mock import Mock, patch
 from workers.transfer import Worker
+import threading
 
 T0 = datetime(2026, 5, 1, 12, 0, tzinfo=timezone.utc)
 
@@ -406,6 +412,130 @@ class SearchDialogTests(unittest.TestCase):
         self.assertIn("tag/type lookups", dlg._info.text())
         dlg._on_results(([("a.png", 1, None)], False), None)
         self.assertNotIn("lookups", dlg._info.text())
+
+
+class PointInTimeTieTests(unittest.TestCase):
+    """REGRESSION (a deleted key brought back): LastModified has one-second
+    resolution, and on a tie the stable sort kept listing order -- versions
+    before delete markers -- so a key created and deleted within a second
+    was "restored" to the moment it was already deleted at."""
+
+    T0 = 1_700_000_000
+
+    def _history(self):
+        return [
+            {"key": "k", "version_id": "v1", "is_latest": False,
+             "is_delete_marker": False, "last_modified": self.T0, "size": 3},
+            {"key": "k", "version_id": "m1", "is_latest": True,
+             "is_delete_marker": True, "last_modified": self.T0, "size": 0},
+        ]
+
+    def test_the_plan_does_not_depend_on_the_order_of_the_listing(self):
+        forward = plan_point_in_time(self._history(), self.T0)
+        backward = plan_point_in_time(self._history()[::-1], self.T0)
+        self.assertEqual(forward, backward)
+        self.assertEqual([a["action"] for a in forward], ["skip"])
+
+
+class SuspendedVersioningIsNotSafeTests(unittest.TestCase):
+    """REGRESSION (a promise that did not hold): the restore dialog says
+    "Nothing is destroyed", and warned only when versioning was off. On a
+    SUSPENDED bucket a restore or delete replaces the "null" version."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._app = _ensure_qapp()
+
+    def _note(self, versioning):
+        dialog = PointInTimeDialog(
+            None, None, make_model(bucket="bkt"), "p/", versioning)
+        self.addCleanup(dialog.close)
+        return dialog.versioning_note.text()
+
+    def test_a_suspended_bucket_is_warned_about(self):
+        self.assertIn("SUSPENDED", self._note("Suspended"))
+
+    def test_an_enabled_bucket_is_not(self):
+        self.assertEqual(self._note("Enabled"), "")
+
+    def test_an_unversioned_bucket_keeps_its_own_warning(self):
+        self.assertIn("not enabled", self._note(""))
+
+
+class _CancellableVersions(_PlanModel):
+    """A history read that waits, so the dialog can move on meanwhile."""
+
+    def __init__(self, versions):
+        super().__init__(versions)
+        self.release = threading.Event()
+        self.cancelled = []
+
+    def list_prefix_versions(self, prefix, cancel_event=None):
+        self.release.wait(5)
+        if cancel_event is not None and cancel_event.is_set():
+            self.cancelled.append(True)
+            raise TransferCancelled("cancelled")
+        return self.versions
+
+
+class PointInTimeEdgeTests(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls._app = _ensure_qapp()
+
+    def _dialog(self, model):
+        mw = types.SimpleNamespace(is_read_only=lambda: False,
+                                   assign_thread_operation=Mock())
+        dlg = PointInTimeDialog(None, mw, model, "p/", versioning="Enabled")
+        self.addCleanup(dlg.close)
+        dlg.moment.setDateTime(QDateTime.fromSecsSinceEpoch(
+            int((T0 + timedelta(minutes=10)).timestamp())))
+        return dlg, mw
+
+    def test_a_plan_for_a_moment_since_changed_is_discarded(self):
+        model = _CancellableVersions(PlanTests.VERSIONS)
+        dlg, _ = self._dialog(model)
+        self.assertTrue(dlg.preview())
+        self.assertFalse(dlg.preview(), "a second scan started over the first")
+        dlg.moment.setDateTime(dlg.moment.dateTime().addSecs(3600))
+        model.release.set()
+        _pump(self._app, lambda: dlg._thread is None)
+        self.assertEqual(dlg.table.rowCount(), 0, "a stale plan was shown")
+        self.assertFalse(dlg.run_btn.isEnabled())
+
+    def test_closing_mid_scan_cancels_it(self):
+        model = _CancellableVersions(PlanTests.VERSIONS)
+        dlg, _ = self._dialog(model)
+        dlg.preview()
+        threading.Timer(0.05, model.release.set).start()
+        dlg.stop_threads()
+        self.assertEqual(model.cancelled, [True])
+        self.assertIsNone(dlg._thread)
+
+    def test_a_plan_with_nothing_to_do(self):
+        dlg, mw = self._dialog(_PlanModel([
+            {"key": "k", "version_id": "1", "last_modified": T0,
+             "is_latest": True, "is_delete_marker": False, "size": 1}]))
+        dlg.preview()
+        _pump(self._app, lambda: dlg._thread is None)
+        self.assertFalse(dlg.run_btn.isEnabled())
+        self.assertIn("1 unchanged", dlg.info.text())
+        self.assertFalse(dlg.run())
+        mw.assign_thread_operation.assert_not_called()
+
+    def test_a_prefix_walk_stops_on_cancel(self):
+        class _Pages:
+            def paginate(self, **_kw):
+                return [{"Versions": []}, {"Versions": []}]
+
+        model = make_model(bucket="b")
+        model._client = types.SimpleNamespace(get_paginator=lambda n: _Pages())
+        cancel = threading.Event()
+        cancel.set()
+        with self.assertRaises(TransferCancelled):
+            model.list_prefix_versions("", cancel_event=cancel)
+
 
 
 if __name__ == "__main__":

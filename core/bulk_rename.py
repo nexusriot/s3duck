@@ -73,10 +73,13 @@ def bulk_rename_plan(items, *, mode=BULK_RENAME_FIND, find="", replace="",
                 return [], [f"Invalid template: {exc}"]
             counter += 1
 
-        new = (new or "").strip()
+        # Stripped only to test for emptiness: stripping the name itself
+        # "renamed" every item with a leading or trailing space that nothing
+        # matched -- "a.txt " onto its selected sibling "a.txt".
+        new = new or ""
         if new == name:
             continue
-        if not new:
+        if not new.strip():
             problems.append(f"{name}: new name would be empty")
             continue
         if "/" in new:
@@ -86,9 +89,11 @@ def bulk_rename_plan(items, *, mode=BULK_RENAME_FIND, find="", replace="",
         kinds.append(bool(is_folder))
 
     targets = {}
-    for old, new in plan:
-        targets.setdefault(new, []).append(old)
-    for new, olds in sorted(targets.items()):
+    # A folder "x" and a file "x" are different keys ("x/..." and "x"), so
+    # only items of the same kind collide.
+    for (old, new), is_folder in zip(plan, kinds):
+        targets.setdefault((new, is_folder), []).append(old)
+    for (new, _is_folder), olds in sorted(targets.items()):
         if len(olds) > 1:
             problems.append(
                 f"'{new}' would be produced by {len(olds)} items: "

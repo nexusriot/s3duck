@@ -19,10 +19,17 @@ from PyQt6.QtCore import QObject, QSettings, QThread, Qt
 from main_window import Worker
 from model import ObjectExists, TransferCancelled
 from tests.support import (
-    MIN_APP_SOURCES, PROJECT_ROOT, _StubModel, _ensure_qapp,
-    make_main_window, patch_app_wide, read_app_sources,
+    _ensure_qapp,
+    _StubModel,
+    FakeS3Client,
+    make_main_window,
+    make_model,
+    MIN_APP_SOURCES,
+    patch_app_wide,
+    PROJECT_ROOT,
+    read_app_sources,
 )
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 
 class WorkerBulkStorageTests(unittest.TestCase):
@@ -1921,3 +1928,147 @@ class SyncLocalDeleteFailureTests(unittest.TestCase):
                 ("delete_local", "gone.txt", os.path.join(tmp, "gone.txt"),
                  "p/gone.txt", 0)])
         self.assertEqual(errors, [])
+
+
+class GlacierRestoreFailuresTests(unittest.TestCase):
+    """REGRESSION (a failed job reported done): restore_object answers
+    (False, reason) for any refusal, and the worker counted all of them as
+    "skipped". A job whose every request was AccessDenied ended green."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = _ensure_qapp()
+
+    def _run(self, code):
+        m = make_model(bucket="bkt")
+        m._client = FakeS3Client(restore_error=botocore.exceptions.ClientError(
+            {"Error": {"Code": code, "Message": "no"}}, "RestoreObject"))
+        worker = Worker(m, [("a.bin", False, 7, "Standard"),
+                            ("b.bin", False, 7, "Standard")])
+        out = {"error": [], "done": []}
+        worker.error.connect(out["error"].append)
+        worker.item_done.connect(out["done"].append)
+        worker.restore()
+        return out
+
+    def test_a_refusal_is_a_failure_and_its_rows_are_not_finished(self):
+        out = self._run("AccessDenied")
+        self.assertEqual(out["done"], [])
+        self.assertEqual(len(out["error"]), 1)
+        self.assertIn("2 object(s) could not be restored", out["error"][0])
+        self.assertIn("a.bin", out["error"][0])
+
+    def test_nothing_to_do_is_still_only_a_skip(self):
+        for code in ("RestoreAlreadyInProgress", "InvalidObjectState"):
+            out = self._run(code)
+            self.assertEqual(out["error"], [], code)
+            self.assertEqual(out["done"], [0, 1], code)
+
+
+def _copy_error(code, op="CopyObject"):
+    return botocore.exceptions.ClientError(
+        {"Error": {"Code": code, "Message": code},
+         "ResponseMetadata": {"HTTPStatusCode": 400}}, op)
+
+
+class MoveResumeTests(unittest.TestCase):
+    def test_a_row_already_moved_is_skipped(self):
+        """A move stopped in its delete pass could never be finished: the
+        rerun's copy of an already-moved row failed with NoSuchKey."""
+        model = MagicMock()
+        model.bucket = "b"
+        model.copy_object.side_effect = [_copy_error("NoSuchKey"), None]
+        model.client.head_object.return_value = {}
+        worker = Worker.__new__(Worker)
+        worker.data_model = model
+        worker._cancel_event = threading.Event()
+        self.assertTrue(worker._already_moved(
+            _copy_error("NoSuchKey"), "dst", None))
+        model.client.head_object.side_effect = _copy_error("404")
+        self.assertFalse(worker._already_moved(
+            _copy_error("NoSuchKey"), "dst", None))
+        self.assertFalse(worker._already_moved(
+            _copy_error("AccessDenied"), "dst", None))
+
+
+class StorageClassPauseTests(unittest.TestCase):
+    """REGRESSION: a row whose objects failed was still reported finished,
+    so a pause dropped it and the resumed job ended "done"."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._app = _ensure_qapp()
+
+    def test_a_failed_row_is_not_marked_done(self):
+        class Model:
+            parallel_files = 1
+
+            def change_storage_class(self, key, cls_, log_fn=None):
+                if key == "bad":
+                    raise RuntimeError("InvalidStorageClass")
+                return True
+
+        worker = Worker(Model(), [("good", False, "STANDARD_IA"),
+                                  ("bad", False, "STANDARD_IA")])
+        done = []
+        worker.item_done.connect(done.append)
+        worker.set_storage_class()
+        self.assertEqual(done, [0])
+
+
+class ArchiveSafetyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = _ensure_qapp()
+
+    def test_existing_archive_survives_cancellation_and_failure(self):
+        for mode in ("cancel", "listing", "stream", "close"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as root:
+                path = os.path.join(root, "saved.zip")
+                with open(path, "wb") as handle:
+                    handle.write(b"valuable existing archive")
+                def stream(*args, **kwargs):
+                    yield b"partial"
+                    raise IOError("read failed")
+                model = types.SimpleNamespace(
+                    get_size=Mock(side_effect=IOError("listing failed"))
+                    if mode == "listing" else Mock(return_value=7),
+                    stream_object=stream if mode == "stream"
+                    else lambda *a, **kw: iter([b"payload"]))
+                worker = Worker(model, [(path, "", "key", False)])
+                errors, finished = [], []
+                worker.error.connect(errors.append)
+                worker.finished.connect(finished.append)
+                if mode == "cancel":
+                    worker.cancel()
+                # Closing writes the ZIP central directory: an error here
+                # must be reported and must not publish the incomplete file.
+                original_close = zipfile.ZipFile.close
+                def close(archive):
+                    had_file = archive.fp is not None
+                    original_close(archive)
+                    if had_file:
+                        raise IOError("close failed")
+                with patch.object(zipfile.ZipFile, "close", close
+                                  if mode == "close" else original_close):
+                    worker.zip_download()
+                with open(path, "rb") as handle:
+                    self.assertEqual(handle.read(), b"valuable existing archive")
+                self.assertEqual(os.listdir(root), ["saved.zip"])
+                self.assertEqual(finished, [mode == "cancel"])
+                if mode != "cancel":
+                    self.assertTrue(errors)
+
+    def test_success_replaces_existing_archive_after_close(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "saved.zip")
+            with open(path, "wb") as handle:
+                handle.write(b"old")
+            model = types.SimpleNamespace(
+                get_size=lambda key: 7,
+                stream_object=lambda *a, **kw: iter([b"payload"]))
+            worker = Worker(model, [(path, "", "key", False)])
+            worker.zip_download()
+            with zipfile.ZipFile(path) as archive:
+                self.assertEqual(archive.read("key"), b"payload")
+            self.assertEqual(os.listdir(root), ["saved.zip"])

@@ -6,6 +6,18 @@ tested without a QApplication, and so the remote half sorts the same way.
 
 import os
 
+# What a resumable download writes beside its destination while it runs
+# (model.PART_SUFFIX and its sidecar). Never user data: a sync or folder
+# upload that picked them up published a sparse, half-written file.
+TRANSFER_SCRATCH_SUFFIXES = (".s3duckpart", ".s3duckpart.meta",
+                             ".s3duckpart.meta.tmp")
+
+
+def is_transfer_scratch(name: str) -> bool:
+    """Whether *name* is one of this app's in-progress download files."""
+    return str(name or "").endswith(TRANSFER_SCRATCH_SUFFIXES)
+
+
 # Column indices of the pane's listing.
 NAME, SIZE, MODIFIED = 0, 1, 2
 

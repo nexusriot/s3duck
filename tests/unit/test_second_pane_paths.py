@@ -15,6 +15,7 @@ from model import FSObjectType
 from tests.support import _ensure_qapp
 from ui.widgets.second_pane import SecondPane
 from unittest.mock import Mock, patch
+import threading
 
 
 class _Remote:
@@ -285,6 +286,75 @@ class SecondPanePathTests(unittest.TestCase):
                           return_value=True) as choose:
             self.pane.mode.setCurrentIndex(self.pane.mode.findData(SecondPane.OTHER))
         choose.assert_called_once()
+
+
+class _SlowRemote:
+    def __init__(self):
+        self.bucket = ""
+        self.current_folder = ""
+        self.release = threading.Event()
+
+    def clone_for_worker(self):
+        return self
+
+    def list(self, prefix):
+        self.release.wait(5)
+        return [Item(f"from-{prefix or 'root'}.txt", FSObjectType.FILE, None, 1)]
+
+
+class StaleListingTests(unittest.TestCase):
+    """REGRESSION (wrong object): a listing still in flight landed in a pane
+    that had moved on, and selected() mapped those rows onto the new target
+    -- so F6 or Del acted on a different object than the one shown."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._app = _ensure_qapp()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        with open(os.path.join(self.tmp.name, "local.txt"), "wb") as handle:
+            handle.write(b"x")
+        self.remote = _SlowRemote()
+        self.pane = SecondPane(None, types.SimpleNamespace(
+            log=Mock(), settings=None, profile_name="me"), self.remote)
+        self.addCleanup(self.pane.shutdown)
+
+    def _land(self):
+        self.remote.release.set()
+        deadline = time.monotonic() + 5
+        while self.pane._thread is not None and time.monotonic() < deadline:
+            self._app.processEvents()
+            time.sleep(0.005)
+        self._app.processEvents()
+
+    def names(self):
+        return [n for n, _d, _s in self.pane.entries()]
+
+    def test_a_late_remote_listing_does_not_replace_local_rows(self):
+        self.pane.set_remote("bkt", "a/")
+        self.pane.set_local(self.tmp.name)
+        self.assertEqual(self.names(), ["local.txt"])
+        self._land()
+        self.assertEqual(self.names(), ["local.txt"])
+
+    def test_moving_on_clears_the_old_rows_and_lists_the_new_target(self):
+        self.pane.set_remote("bkt", "a/b/")
+        self.pane.go_up()
+        self.assertEqual(self.pane.entries(), [],
+                         "rows from a/b/ stayed on screen for a/")
+        self._land()
+        self.assertEqual(self.names(), ["from-a/.txt"])
+
+    def test_a_refresh_asked_for_while_listing_runs_is_not_lost(self):
+        self.pane.set_remote("bkt", "a/")
+        self.pane.refresh()
+        self.assertTrue(self.pane._refresh_again)
+        self._land()
+        self.assertFalse(self.pane._refresh_again)
+        self.assertEqual(self.names(), ["from-a/.txt"])
+
 
 
 if __name__ == "__main__":

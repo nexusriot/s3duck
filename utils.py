@@ -40,6 +40,11 @@ except Exception:
     keyring = None
 from PyQt6.QtGui import QCursor, QIcon, QTransform
 from PyQt6.QtWidgets import QApplication, QProgressDialog
+# is_transient_error and its tables live in core.errors so the s3 layer can
+# use them; re-exported here for existing callers.
+from core.errors import (  # noqa: F401
+    TRANSIENT_ERROR_CODES, TRANSIENT_HTTP_STATUS, is_transient_error)
+from core.local_files import is_transfer_scratch
 from settings_store import SettingsStore
 
 PROFILE_BUNDLE_VERSION = 1
@@ -561,45 +566,6 @@ def themed_icon(name, fallback_path="", probe_size: int = ICON_PROBE_SIZE):
         icon = bundled_icon(fallback_path, probe_size)
     _icon_cache[key] = icon
     return icon
-
-
-# Failures that are the service asking for patience rather than saying no.
-TRANSIENT_ERROR_CODES = frozenset({
-    "InternalError", "InternalServerError", "ServiceUnavailable", "SlowDown",
-    "RequestTimeout", "RequestTimeoutException", "RequestTimeTooSkewed",
-    "ThrottlingException", "Throttling", "TooManyRequests",
-    "OperationAborted", "ConditionalRequestConflict",
-    "PriorRequestNotComplete", "BandwidthLimitExceeded",
-    "503 SlowDown",
-})
-TRANSIENT_HTTP_STATUS = frozenset({429, 500, 502, 503, 504})
-
-
-def is_transient_error(exc) -> bool:
-    """
-    Whether a failure is worth retrying on its own.
-
-    botocore already retries inside one request; this is about the job above
-    it, which it gave up on. Only the service's own "try again" answers count
-    — an AccessDenied retried on a timer is just a slower AccessDenied.
-    """
-    response = getattr(exc, "response", None)
-    if isinstance(response, dict):
-        code = str((response.get("Error") or {}).get("Code") or "")
-        if code in TRANSIENT_ERROR_CODES:
-            return True
-        status = (response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
-        try:
-            if int(status) in TRANSIENT_HTTP_STATUS:
-                return True
-        except (TypeError, ValueError):
-            pass
-        return False
-    # Connection-level failures never reached the service at all.
-    name = type(exc).__name__
-    return name in ("EndpointConnectionError", "ConnectionClosedError",
-                    "ConnectTimeoutError", "ReadTimeoutError",
-                    "IncompleteReadError", "ConnectionError")
 
 
 def describe_client_error(exc) -> str:
@@ -1285,6 +1251,8 @@ def scan_local_tree(root, *, strict=False) -> dict:
         dirnames[:] = [d for d in dirnames
                        if not os.path.islink(os.path.join(dirpath, d))]
         for filename in filenames:
+            if is_transfer_scratch(filename):
+                continue    # an interrupted download's partial, not a file
             full = os.path.join(dirpath, filename)
             try:
                 stat = os.stat(full)

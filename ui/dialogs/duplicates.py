@@ -134,12 +134,24 @@ class DuplicateFinderDialog(DialogDismissMixin, QDialog):
             if cancel_event is not None and cancel_event.is_set():
                 raise TransferCancelled("cancelled")
             fingerprints = []
-            for key, _modified in group.get("members") or []:
+            members = list(group.get("members") or [])
+            for key, _modified in members:
                 try:
                     fingerprints.append(model.object_fingerprint(key))
                 except Exception:
                     fingerprints.append(("", ""))
-            verdicts.append(DataModel.compare_fingerprints(fingerprints))
+            verdict = DataModel.compare_fingerprints(fingerprints)
+            if verdict == "different" and len(members) > 2:
+                # "Different" only says the whole group is not one set of
+                # copies; members sharing a full digest are still proven
+                # duplicates of each other and must not be thrown out with it.
+                by_value = {}
+                for member, (_kind, value) in zip(members, fingerprints):
+                    by_value.setdefault(value, []).append(member)
+                matched = [m for m in by_value.values() if len(m) >= 2]
+                if matched:
+                    verdict = ("split", matched)
+            verdicts.append(verdict)
         return verdicts
 
     def _confirm_candidates(self):
@@ -182,13 +194,31 @@ class DuplicateFinderDialog(DialogDismissMixin, QDialog):
             return
         confirmed = 0
         ruled_out = 0
+        replacements = {}
         for group, verdict in zip(pending, list(verdicts or [])):
+            if isinstance(verdict, tuple) and verdict[0] == "split":
+                size = group.get("size", 0)
+                replacements[id(group)] = [{
+                    "size": size,
+                    "etag": "",
+                    "members": sorted(members, key=lambda m: m[0]),
+                    "count": len(members),
+                    "wasted": size * (len(members) - 1),
+                    "confirmed": True,
+                } for members in verdict[1]]
+                confirmed += len(verdict[1])
+                continue
             if verdict == "same":
                 group["confirmed"] = True
                 confirmed += 1
             elif verdict == "different":
                 group["ruled_out"] = True
                 ruled_out += 1
+        if replacements:
+            regrouped = []
+            for group in self._groups:
+                regrouped.extend(replacements.get(id(group), [group]))
+            self._groups = regrouped
         if ruled_out:
             # A group proven to hold different bytes is not a finding.
             self._groups = [group for group in self._groups

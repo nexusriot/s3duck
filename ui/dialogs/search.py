@@ -304,11 +304,15 @@ class SearchDialog(DialogDismissMixin, QDialog):
             "content_type": self._ctype.text().strip(),
         }
         if self._use_after.isChecked():
+            # The picker shows local calendar days; convert that day's
+            # bounds to UTC instead of reading them as UTC midnight.
             kwargs["modified_after"] = datetime.combine(
-                self._after.date().toPyDate(), dtime.min, tzinfo=timezone.utc)
+                self._after.date().toPyDate(), dtime.min
+            ).astimezone().astimezone(timezone.utc)
         if self._use_before.isChecked():
             kwargs["modified_before"] = datetime.combine(
-                self._before.date().toPyDate(), dtime.max, tzinfo=timezone.utc)
+                self._before.date().toPyDate(), dtime.max
+            ).astimezone().astimezone(timezone.utc)
         return kwargs
 
     def search_config(self) -> dict:

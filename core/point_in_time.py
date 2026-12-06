@@ -50,7 +50,10 @@ def plan_point_in_time(versions, as_of) -> list:
         # newer of two equal stamps, whatever order they arrived in.
         history = sorted(
             by_key[key],
-            key=lambda v: (_stamp(v), bool(v.get("is_latest"))),
+            # And between two equal stamps neither of which is current, the
+            # delete marker is the later write: it was put over the version.
+            key=lambda v: (_stamp(v), bool(v.get("is_latest")),
+                           bool(v.get("is_delete_marker"))),
             reverse=True)
         current = next((v for v in history if v.get("is_latest")), history[0])
         then = next((v for v in history if _stamp(v) <= moment), None)

@@ -10,13 +10,27 @@ import botocore.exceptions
 from PyQt6.QtCore import QSettings
 from PyQt6.QtWidgets import QMessageBox
 from core.queue_state import (
-    PENDING_JOB_LIMIT, describe_pending, parse_pending, remaining_job,
-    restore_rows, serialize_pending, split_restorable,
+    describe_pending,
+    parse_pending,
+    PENDING_JOB_LIMIT,
+    remaining_job,
+    restore_rows,
+    serialize_pending,
+    split_restorable,
+    sse_c_md5,
 )
 from model import TransferCancelled
-from tests.support import PROJECT_ROOT, _StubModel, _ensure_qapp, make_main_window
+from tests.support import (
+    _ensure_qapp,
+    _StubModel,
+    _StubWindowCase,
+    make_main_window,
+    PROJECT_ROOT,
+)
 from ui.widgets.queue_panel import TransferQueuePanel, _QEntry
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from core.point_in_time import DELETE, RESTORE
+from workers.transfer import Worker
 
 
 def _entry(entry_id, method="upload", job=None, status="queued", **kw):
@@ -628,6 +642,286 @@ class StoreKeyTests(unittest.TestCase):
             store=types.SimpleNamespace(profile_key=lambda n: f"{n}/x"))
         self.assertEqual(
             main_window.MainWindow._pending_queue_key(stub), "pending_queue/x")
+
+
+class DeclinedRestoreKeepsTheOfferTests(_StubWindowCase):
+    """REGRESSION (saved work silently erased): Restore cleared the pending
+    records before queueing them. Declining the credentials prompt left
+    nothing queued and nothing offered, and the next queue write removed
+    the jobs from disk."""
+
+    def test_jobs_that_could_not_be_queued_are_still_offered_and_stored(self):
+        win = self._window()
+        with patch.object(main_window.MainWindow, "transfers_active",
+                          lambda _s: True):
+            win.assign_thread_operation(
+                "delete", ["a", "b"], need_refresh=False)
+        win.close()
+        again = self._window()
+        self.assertTrue(again._queue_panel.restore_offer_visible())
+        again._credentials_ok_for_transfer = lambda: False
+        self.assertEqual(again.restore_pending_queue(), 0)
+        self.assertTrue(again._queue_panel.restore_offer_visible())
+        self.assertEqual(len(again._pending_restore), 1)
+        # A job queued meanwhile must not write the offered ones away.
+        again._credentials_ok_for_transfer = lambda: True
+        with patch.object(main_window.MainWindow, "_start_transfer",
+                          lambda _s, e: None):
+            again.assign_thread_operation(
+                "download", [("k", "/tmp/x", 1, "/tmp")], need_refresh=False)
+        self.assertIn("delete",
+                      [r["method"] for r in again.load_pending_queue()])
+        # ... and a second try, with credentials, restores them.
+        with patch.object(main_window.MainWindow, "_start_transfer",
+                          lambda _s, e: None):
+            self.assertEqual(again.restore_pending_queue(), 1)
+        self.assertFalse(again._queue_panel.restore_offer_visible())
+
+
+class PendingQueueRestoreTests(_QueueWindowCase):
+    """Saved queue records across restores, profile switches and SSE-C."""
+
+    def _queued(self, win, job, **kw):
+        with patch.object(main_window.MainWindow, "transfers_active",
+                          lambda _s: True):
+            return win.assign_thread_operation("delete", job,
+                                               need_refresh=False, **kw)
+
+    def test_unanswered_records_survive_this_sessions_queue_changes(self):
+        """The bar was still up while every queue change erased the saved
+        jobs behind it; a restart then had nothing to offer."""
+        win = self._window()
+        self._queued(win, ["old"])
+        win.close()
+        again = self._window()
+        self.assertTrue(again._queue_panel.restore_offer_visible())
+        entry = self._queued(again, ["new"])
+        again._on_queue_cancel_requested(entry.entry_id)
+        self.assertEqual([r["job"] for r in self._stored(again)], [["old"]])
+        again.close()
+        third = self._window()
+        self.assertTrue(third._queue_panel.restore_offer_visible())
+        third.discard_pending_queue()
+        self.assertEqual(self._stored(third), [])
+
+    def test_restoring_keeps_the_record_until_the_job_is_live(self):
+        win = self._window()
+        self._queued(win, ["old"])
+        win.close()
+        again = self._window()
+        with patch.object(main_window.MainWindow, "transfers_active",
+                          lambda _s: True):
+            again.restore_pending_queue()
+        self.assertEqual([r["job"] for r in self._stored(again)], [["old"]])
+
+    def _minted_window(self, access_key):
+        with patch.object(main_window, "DataModel", _StubModel):
+            win = make_main_window(PROJECT_ROOT, self.settings,
+                                   access_key=access_key,
+                                   credential_process="aws-sso-mint")
+        self.addCleanup(win.close)
+        return win
+
+    def test_a_minted_profile_keeps_its_jobs_across_new_session_keys(self):
+        win = self._minted_window("ASIA-FIRST-SESSION")
+        self._queued(win, ["k"], start_paused=True)
+        win.close()
+        again = self._minted_window("ASIA-NEW-SESSION")
+        self.assertTrue(again._queue_panel.restore_offer_visible(),
+                        "a fresh SSO session threw the paused job away")
+
+    def test_a_fixed_key_profile_with_another_key_is_still_refused(self):
+        win = self._window()
+        self._queued(win, ["k"])
+        win.close()
+        again = self._window()
+        again.data_model.access_key = "SOMEONE-ELSE"
+        self.assertFalse(again.offer_pending_restore())
+
+    def test_an_unsaveable_paused_job_stays_through_a_profile_switch(self):
+        win = self._window()
+        huge = self._queued(win, ["k"] * 10001, start_paused=True)
+        small = self._queued(win, ["s"], start_paused=True)
+        self.assertEqual(win._park_paused_for_profile_switch(), 1)
+        self.assertIn(huge.entry_id, win._queue_entries)
+        self.assertNotIn(small.entry_id, win._queue_entries)
+        self.assertEqual([r["job"] for r in self._stored(win)], [["s"]])
+
+    def test_an_sse_c_job_comes_back_paused_and_needs_its_key(self):
+        win = self._window()
+        key = bytes(range(32))
+        win.data_model.set_sse_c_key(key)
+        self._queued(win, ["enc"])
+        stored = self._stored(win)
+        self.assertEqual(stored[0]["sse_c_md5"], sse_c_md5(key))
+        self.assertNotIn("sse_c_key", json.dumps(stored))
+        win.close()
+        again = self._window()
+        started = []
+        with patch.object(main_window.MainWindow, "_start_transfer",
+                          lambda _s, e: started.append(e)):
+            again.restore_pending_queue()
+            entry = again.paused_entries()[0]
+            self.assertEqual(started, [], "an SSE-C job restarted without its key")
+            self.assertFalse(again.resume_entry(entry.entry_id))
+            again.data_model.set_sse_c_key(bytes(32))
+            self.assertFalse(again.resume_entry(entry.entry_id), "a wrong key was accepted")
+            again.data_model.set_sse_c_key(key)
+            self.assertTrue(again.resume_entry(entry.entry_id))
+        self.assertEqual(started[0].source_model.sse_c_key, key)
+
+    def test_cancel_while_pausing_cancels(self):
+        win = self._window()
+        fake = _BlockingDeletes(block="b")
+        with patch.object(type(win.data_model), "clone_for_worker",
+                          lambda _s: fake):
+            entry = win.assign_thread_operation("delete", ["a", "b"],
+                                                need_refresh=False)
+            self.assertTrue(fake.reached.wait(5))
+            win.pause_entry(entry.entry_id)
+            win._on_queue_cancel_requested(entry.entry_id)
+            self._pump(lambda: win._active_entry is None)
+        self.assertEqual(entry.status, "cancelled")
+        self.assertEqual(self._stored(win), [])
+
+    def test_undo_after_a_resume_covers_the_whole_delete(self):
+        win = self._window()
+        fake = _BlockingDeletes(block="b")
+        recorded = []
+        win._record_undoable_delete = (
+            lambda keys, **_kw: recorded.append(keys))
+        with patch.object(type(win.data_model), "clone_for_worker",
+                          lambda _s: fake):
+            entry = win.assign_thread_operation("delete", ["a", "b", "c"],
+                                                need_refresh=False)
+            self.assertTrue(fake.reached.wait(5))
+            win.pause_entry(entry.entry_id)
+            self._pump(lambda: entry.status == "paused")
+            fake.released = True
+            win.resume_entry(entry.entry_id)
+            self._pump(lambda: entry.status == "done")
+        self.assertEqual(entry.job, ["b", "c"])
+        self.assertEqual(recorded, [["a", "b", "c"]])
+        self.assertEqual(win.load_transfer_history()[0]["items"], 3)
+
+
+class RestoreJobEdgeTests(_QueueWindowCase):
+    """The restore job is item-resumable: a pause keeps what it did."""
+
+    def test_the_worker_stops_on_cancel_before_the_next_key(self):
+        calls = []
+        worker = None
+
+        def restore(k, v, **kw):
+            calls.append(k)
+            worker.cancel()
+
+        source = types.SimpleNamespace(parallel_files=1, make_version_current=restore,
+                                       mark_deleted=lambda k: calls.append(("d", k)))
+        worker = Worker(source, [("a", RESTORE, "1"), ("b", DELETE, "")])
+        outcome = []
+        worker.finished.connect(outcome.append)
+        worker.restore_versions()
+        self.assertEqual(calls, ["a"])
+        self.assertEqual(outcome, [True])
+
+    def test_a_paused_restore_resumes_with_the_remaining_keys(self):
+        win = self._window()
+        reached = threading.Event()
+        release = threading.Event()
+        restored = []
+
+        class _Model:
+            bucket = "bkt"
+
+            def make_version_current(self, key, version_id, log_fn=None):
+                if key == "b" and not release.is_set():
+                    reached.set()
+                    release.wait(5)
+                    raise TransferCancelled("cancelled")
+                restored.append(key)
+
+            def mark_deleted(self, key):
+                restored.append(("deleted", key))
+
+        model = _Model()
+        with patch.object(type(win.data_model), "clone_for_worker", lambda _s: model):
+            entry = win.assign_thread_operation(
+                "restore_versions", [("a", RESTORE, "1"), ("b", RESTORE, "2"),
+                                     ("c", DELETE, "")], need_refresh=False)
+            self.assertTrue(reached.wait(5))
+            win.pause_entry(entry.entry_id)
+            release.set()
+            self._pump(lambda: entry.status == "paused")
+            self.assertEqual(self._stored(win)[0]["job"],
+                             [["b", RESTORE, "2"], ["c", DELETE, ""]])
+            win.resume_entry(entry.entry_id)
+            self._pump(lambda: entry.status == "done")
+        self.assertEqual(restored, ["a", "b", ("deleted", "c")])
+
+    def test_pause_all_parks_the_running_job_too(self):
+        win = self._window()
+        reached = threading.Event()
+
+        class _Model:
+            bucket = "bkt"
+
+            def delete(self, key, log_fn=None, cancel_event=None):
+                reached.set()
+                while not cancel_event.is_set():
+                    time.sleep(0.01)
+                raise TransferCancelled("cancelled")
+
+        with patch.object(type(win.data_model), "clone_for_worker",
+                          lambda _s: _Model()):
+            running = win.assign_thread_operation("delete", ["a"], need_refresh=False)
+            waiting = win.assign_thread_operation("delete", ["b"], need_refresh=False)
+            self.assertTrue(reached.wait(5))
+            win.pause_all_transfers()
+            self._pump(lambda: running.status == "paused")
+        self.assertEqual(waiting.status, "paused")
+        self.assertEqual(win._transfer_queue, [], "a job started after pause all")
+
+    def test_a_failing_follow_up_is_logged_and_the_queue_moves_on(self):
+        win = self._window()
+        logged = []
+        win.log = logged.append
+
+        class _Model:
+            bucket = "bkt"
+
+            def delete(self, key, **kw):
+                pass
+
+        with patch.object(type(win.data_model), "clone_for_worker", lambda _s: _Model()):
+            first = win.assign_thread_operation("delete", ["a"], need_refresh=False)
+            first.on_finished = Mock(side_effect=RuntimeError("disk full"))
+            second = win.assign_thread_operation("delete", ["b"], need_refresh=False)
+            self._pump(lambda: second.status == "done")
+        self.assertEqual(first.status, "done")
+        self.assertTrue(any("follow-up failed: disk full" in m for m in logged), logged)
+
+
+class PersistOrderTests(unittest.TestCase):
+
+    def _entry(self, eid, status="queued"):
+        return types.SimpleNamespace(
+            entry_id=eid, method="delete", job=[f"k{eid}"], status=status,
+            label=f"job {eid}", need_refresh=False, source_bucket="",
+            bucket="b", if_none_match=False, origin={}, done_items=set(),
+            sse_c_md5="")
+
+    def test_queue_order_is_kept(self):
+        entries = [self._entry(1, "running"), self._entry(2), self._entry(3)]
+        records, _ = serialize_pending(entries, order=[3, 2])
+        self.assertEqual([r["label"] for r in records],
+                         ["job 1", "job 3", "job 2"])
+
+    def test_without_order_age_order(self):
+        entries = [self._entry(2), self._entry(1)]
+        records, _ = serialize_pending(entries)
+        self.assertEqual([r["label"] for r in records], ["job 1", "job 2"])
+
 
 
 if __name__ == "__main__":

@@ -39,7 +39,8 @@ from tests.support import (
     _FakeVersionsModel, _StubModel, _dt, _ensure_qapp, make_main_window,
     make_model, read_app_sources,
 )
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
+from ui.dialogs.duplicates import DuplicateFinderDialog
 
 
 class SearchRegexValidationTests(unittest.TestCase):
@@ -2472,3 +2473,16 @@ class PreviewEditFidelityTests(unittest.TestCase):
         self.assertNotIn("StorageClass", put)
         self.assertNotIn("ServerSideEncryption", put)
         self.assertEqual(put["ContentType"], "text/plain")
+
+
+class DuplicateSplitTests(unittest.TestCase):
+    def test_matching_members_survive_a_different_one(self):
+        """A and B with the same full digest were ruled out together with
+        a different C."""
+        model = MagicMock()
+        digests = {"a": ("full", "CRC32:1"), "b": ("full", "CRC32:1"),
+                   "c": ("full", "CRC32:2")}
+        model.object_fingerprint.side_effect = lambda key: digests[key]
+        group = {"members": [("a", 0), ("b", 0), ("c", 0)], "size": 5}
+        verdicts = DuplicateFinderDialog.confirm_groups(model, [group])
+        self.assertEqual(verdicts, [("split", [[("a", 0), ("b", 0)]])])
