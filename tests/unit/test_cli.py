@@ -8,6 +8,7 @@ from PyQt6.QtCore import QSettings
 from core.entries import Item
 from model import FSObjectType
 import s3duck_cli
+from tests.support import PerKeyDeleteFake
 from s3duck_cli import EXIT_FAILED, EXIT_OK, EXIT_USAGE, main
 from utils import Crypto, set_session_key
 import shutil
@@ -53,12 +54,22 @@ class _FakeModel:
         with open(path, "rb") as handle:
             self.objects[key] = handle.read()
 
-    def download_file(self, key, local_name, folder_path, **_kw):
+    def download_file(self, key, local_name, folder_path, **kw):
+        self.sizes_passed = getattr(self, "sizes_passed", {})
+        self.sizes_passed[key] = kw.get("size")
         with open(local_name, "wb") as handle:
             handle.write(self.objects[key])
 
     def delete(self, key, **_kw):
         self.objects.pop(key, None)
+        return True
+
+    def delete_keys(self, keys, done_cb=None, **_kw):
+        self.batched_deletes = getattr(self, "batched_deletes", 0) + 1
+        for index, key in enumerate(keys):
+            self.objects.pop(key, None)
+            if done_cb is not None:
+                done_cb(index)
         return True
 
 
@@ -146,6 +157,59 @@ class CliTests(unittest.TestCase):
         self.assertEqual(self.model.objects["p/new.txt"], b"N")
         self.assertNotIn("p/sub/b.txt", self.model.objects)
 
+    def test_remote_extras_go_in_one_batched_delete(self):
+        """REGRESSION (cost): `sync --delete` removed each remote extra
+        with its own DeleteObject; a thousand extras were a thousand
+        round trips instead of one DeleteObjects."""
+        model = _FakeModel({"p/x1": b"1", "p/x2": b"2", "p/x3": b"3"})
+        os.makedirs(self.path("empty-but-one"))
+        self.write("empty-but-one/keep.txt", b"K")
+        code, _out, err = self.run_cli("sync", "--delete", "--force",
+                                       self.path("empty-but-one"),
+                                       "s3://b/p/", model=model)
+        self.assertEqual(code, EXIT_OK, err)
+        self.assertEqual(model.batched_deletes, 1)
+        self.assertEqual(sorted(model.objects), ["p/keep.txt"])
+
+    def test_a_failed_batch_delete_counts_what_was_left(self):
+        model = _FakeModel({"p/x1": b"1", "p/x2": b"2"})
+
+        def refuse(keys, done_cb=None, **_kw):
+            done_cb(0)
+            raise RuntimeError("AccessDenied")
+        model.delete_keys = refuse
+        os.makedirs(self.path("none"))
+        code, _out, err = self.run_cli("sync", "--delete", "--force",
+                                       self.path("none"), "s3://b/p/",
+                                       model=model)
+        self.assertEqual(code, EXIT_FAILED)
+        self.assertIn("failed for 1 file(s)", err)
+
+    def test_downloads_reuse_the_listing_size(self):
+        """Each file's size from the listing reaches download_file, which is
+        what spares it the HEAD a size-less download pays."""
+        code, _o, _e = self.run_cli("cp", "-r", "s3://b/p/", self.path("dl2"))
+        self.assertEqual(code, EXIT_OK)
+        self.assertEqual(self.model.sizes_passed,
+                         {"p/a.txt": 1, "p/sub/b.txt": 2})
+        self.model.sizes_passed = {}
+        code, _o, _e = self.run_cli("sync", "s3://b/p/", self.path("mirror2"))
+        self.assertEqual(code, EXIT_OK)
+        self.assertEqual(self.model.sizes_passed,
+                         {"p/a.txt": 1, "p/sub/b.txt": 2})
+
+    def test_parallel_transfers_still_do_every_file(self):
+        model = _FakeModel({f"p/f{i}": bytes([i]) for i in range(20)})
+        model.parallel_files = 4
+        code, _o, err = self.run_cli("cp", "-r", "s3://b/p/",
+                                     self.path("par"), model=model)
+        self.assertEqual(code, EXIT_OK, err)
+        self.assertEqual(len(os.listdir(self.path("par"))), 20)
+        code, _o, err = self.run_cli("cp", "-r", self.path("par"),
+                                     "s3://b/up/", model=model)
+        self.assertEqual(code, EXIT_OK, err)
+        self.assertEqual(sum(k.startswith("up/") for k in model.objects), 20)
+
     def test_sync_down_and_exclude(self):
         code, _out, _err = self.run_cli("sync", "--exclude", "sub/", "s3://b/p/",
                                         self.path("mirror"))
@@ -225,7 +289,7 @@ class CliSyncAndCopyTests(unittest.TestCase):
     a recursive download of a prefix that does not exist exited 0, and the
     download containment check was applied to uploads and remote deletes."""
 
-    class _Model:
+    class _Model(PerKeyDeleteFake):
         def __init__(self, tree=None):
             self.tree = dict(tree or {})
             self.uploaded, self.deleted = [], []

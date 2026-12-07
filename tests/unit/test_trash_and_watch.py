@@ -9,6 +9,7 @@ from PyQt6.QtWidgets import QMessageBox
 from core.sync_plan import local_delete_guard
 from core.trash import TRASH_PREFIX, in_trash, restore_rows, split_for_trash
 from tests.support import (
+    PerKeyDeleteFake,
     _ensure_qapp,
     _StubModel,
     _StubWindowCase,
@@ -210,7 +211,7 @@ class WatchDialogTests(unittest.TestCase):
             self.assertEqual(dlg._guard_note.text(), "")
 
 
-class _Store:
+class _Store(PerKeyDeleteFake):
     """An in-memory bucket with the Model methods move and delete call."""
 
     bucket = "bkt"

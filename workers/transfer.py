@@ -124,18 +124,24 @@ class Worker(QObject):
     def download(self):
         # total bytes across everything in this batch, including dirs
         total_bytes_all = 0
-        for key, local_name, size, folder_path in self.job:
+        # The listing made here for the byte total is the one the download
+        # itself uses: listing every folder twice doubled its LIST requests.
+        listings = {}
+        for index, (key, local_name, size, folder_path) in enumerate(self.job):
             if self._cancel_event.is_set():
                 raise TransferCancelled("cancelled")
 
             if local_name is not None:
                 total_bytes_all += int(size or 0)
             else:
+                entries = []
                 for k, s in self.data_model.get_keys(key, log_fn=self.progress.emit):
                     if self._cancel_event.is_set():
                         raise TransferCancelled("cancelled")
+                    entries.append((k, s))
                     if k and not k.endswith("/"):
                         total_bytes_all += int(s or 0)
+                listings[index] = entries
         total_bytes_all = max(1, int(total_bytes_all))
 
         done_all = 0
@@ -179,8 +185,8 @@ class Worker(QObject):
 
             return _cb
 
-        def _download_one(item):
-            key, local_name, size, folder_path = item
+        def _download_one(pair):
+            index, (key, local_name, size, folder_path) = pair
             if local_name:
                 msg = "downloading %s -> %s (%s)" % (key, local_name, size)
             else:
@@ -192,6 +198,8 @@ class Worker(QObject):
                     progress_cb=make_cb(),
                     cancel_event=self._cancel_event,
                     log_fn=self.progress.emit,
+                    **({"size": size} if local_name else
+                       {"entries": listings.get(index)}),
                 )
             except DownloadIncomplete as exc:
                 # The rest of that folder is already on disk; raising here
@@ -205,7 +213,9 @@ class Worker(QObject):
 
         incomplete = []
         incomplete_lock = threading.Lock()
-        run_parallel(list(enumerate(self.job)), self._tracked(_download_one),
+        # Each item carries its own index, which is what finds its listing.
+        run_parallel(list(enumerate(enumerate(self.job))),
+                     self._tracked(_download_one),
                      self._file_workers,
                      cancel_event=self._cancel_event)
 
@@ -220,17 +230,18 @@ class Worker(QObject):
 
     @job_runner("delete")
     def delete(self):
-        for index, key in enumerate(self.job):
-            if self._cancel_event.is_set():
-                raise TransferCancelled("cancelled")
-            msg = "moving %s -> /dev/null" % key
-            self.progress.emit(msg)
-            # The event, not just the check above: deleting a prefix is one
-            # call per batch of a thousand keys, so without it Cancel did
-            # nothing until a whole folder had been walked.
-            self.data_model.delete(key, log_fn=self.progress.emit,
-                                   cancel_event=self._cancel_event)
-            self.item_done.emit(index)
+        if self._cancel_event.is_set():
+            raise TransferCancelled("cancelled")
+        for key in self.job:
+            self.progress.emit("moving %s -> /dev/null" % key)
+        # One DeleteObjects per thousand selected files rather than one
+        # DeleteObject each; folders are still walked a batch at a time.
+        # The event goes all the way down: deleting a prefix is one call per
+        # batch of a thousand keys, so without it Cancel did nothing until a
+        # whole folder had been walked.
+        self.data_model.delete_keys(list(self.job), log_fn=self.progress.emit,
+                                    cancel_event=self._cancel_event,
+                                    done_cb=self.item_done.emit)
 
     @job_runner("upload")
     def upload(self):
@@ -530,17 +541,17 @@ class Worker(QObject):
                     continue
                 copied_sources.append((src_key, None))
         # Sources are removed only after every copy succeeded, so a failure
-        # mid-way never leaves the data deleted-but-not-copied.
+        # mid-way never leaves the data deleted-but-not-copied. Single files
+        # and folder manifests alike go out as DeleteObjects batches: a move
+        # of twenty selected files used to end in twenty DeleteObject calls.
+        doomed = []
         for src_key, manifest in copied_sources:
             if self._cancel_event.is_set():
                 raise TransferCancelled("cancelled")
             self.progress.emit(f"removing {src_key}")
-            if manifest is None:
-                self.data_model.delete(src_key, log_fn=self.progress.emit,
-                                       cancel_event=self._cancel_event)
-            else:
-                self.data_model.delete_exact(manifest, log_fn=self.progress.emit,
-                                             cancel_event=self._cancel_event)
+            doomed.extend([src_key] if manifest is None else manifest)
+        self.data_model.delete_exact(doomed, log_fn=self.progress.emit,
+                                     cancel_event=self._cancel_event)
 
     def _already_moved(self, exc, dst_key, dst_bucket) -> bool:
         """
@@ -668,7 +679,7 @@ class Worker(QObject):
             return _cb
 
         def _sync_one(item):
-            action, rel, local_path, key, _size = item
+            action, rel, local_path, key, size = item
             # Recover the chosen root from the relative path carried in the
             # job, rather than trusting a parent that may now be a symlink.
             if action in ("download", "delete_local"):
@@ -689,15 +700,13 @@ class Worker(QObject):
                 parent = os.path.dirname(local_path)
                 if parent:
                     os.makedirs(parent, exist_ok=True)
+                # The plan's size came from the listing it was built on;
+                # passing it spares each small file its HEADs.
                 self.data_model.download_file(
                     key, local_path, local_root, progress_cb=_make_cb(),
                     cancel_event=self._cancel_event,
-                    log_fn=self.progress.emit,
+                    log_fn=self.progress.emit, size=size,
                 )
-            elif action == "delete_remote":
-                self.progress.emit(f"sync delete remote {rel}")
-                self.data_model.delete(key, log_fn=self.progress.emit,
-                                       cancel_event=self._cancel_event)
             elif action == "delete_local":
                 self.progress.emit(f"sync delete local {rel}")
                 try:
@@ -719,9 +728,22 @@ class Worker(QObject):
 
         local_failures = []
         local_failures_lock = threading.Lock()
-        run_parallel(list(enumerate(self.job)), self._tracked(_sync_one),
+        rows = list(enumerate(self.job))
+        # Remote deletions are batched into DeleteObjects calls instead of a
+        # DeleteObject per file; everything else runs in parallel as before.
+        remote_deletes = [(index, item) for index, item in rows
+                          if item[0] == "delete_remote"]
+        run_parallel([pair for pair in rows if pair[1][0] != "delete_remote"],
+                     self._tracked(_sync_one),
                      self._file_workers,
                      cancel_event=self._cancel_event)
+        if remote_deletes:
+            for _index, item in remote_deletes:
+                self.progress.emit(f"sync delete remote {item[1]}")
+            self.data_model.delete_keys(
+                [item[3] for _index, item in remote_deletes],
+                log_fn=self.progress.emit, cancel_event=self._cancel_event,
+                done_cb=lambda pos: self.item_done.emit(remote_deletes[pos][0]))
 
         self.batch_progress.emit(int(done_all), int(total_bytes_all))
         if local_failures:

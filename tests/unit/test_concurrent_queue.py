@@ -7,10 +7,11 @@ import unittest
 from unittest.mock import patch
 
 from model import TransferCancelled
+from tests.support import PerKeyDeleteFake
 from tests.unit.test_queue_persistence import _QueueWindowCase
 
 
-class _GatedDeletes:
+class _GatedDeletes(PerKeyDeleteFake):
     """A worker model whose delete of each key waits until it is let go.
 
     It records how many deletes were in flight at once, which is the

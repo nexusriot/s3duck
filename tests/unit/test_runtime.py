@@ -16,6 +16,7 @@ from PyQt6.QtCore import QDir, QSettings
 from PyQt6.QtWidgets import QDialogButtonBox
 from model import Model, TransferCancelled, installed_sdk_accepts
 from tests.support import (
+    PerKeyDeleteFake,
     PROJECT_ROOT, FakeS3Client, _MultipartClient, _StubModel, _ensure_qapp,
     make_main_window, make_model, patch_app_wide,
 )
@@ -411,7 +412,7 @@ class _RefusingPutClient(FakeS3Client):
             "PutObject")
 
 
-class _DeleteOnlyModel:
+class _DeleteOnlyModel(PerKeyDeleteFake):
     """Just enough model for Worker.delete()."""
 
     parallel_files = 1

@@ -21,6 +21,7 @@ from core.queue_state import (
 )
 from model import TransferCancelled
 from tests.support import (
+    PerKeyDeleteFake,
     _ensure_qapp,
     _StubModel,
     _StubWindowCase,
@@ -164,7 +165,7 @@ class QueuePanelPauseTests(unittest.TestCase):
         self.assertFalse(panel.restore_offer_visible())
 
 
-class _BlockingDeletes:
+class _BlockingDeletes(PerKeyDeleteFake):
     """A worker model whose delete of ``block`` waits for the cancel."""
 
     def __init__(self, block):
@@ -451,7 +452,7 @@ def _connection_reset():
         endpoint_url="https://s3.example.test/bkt")
 
 
-class _FlakyDeletes:
+class _FlakyDeletes(PerKeyDeleteFake):
     """A worker model whose delete of each key in ``fail_once`` fails once."""
 
     def __init__(self, fail_once=(), bucket="bkt"):
@@ -863,7 +864,7 @@ class RestoreJobEdgeTests(_QueueWindowCase):
         win = self._window()
         reached = threading.Event()
 
-        class _Model:
+        class _Model(PerKeyDeleteFake):
             bucket = "bkt"
 
             def delete(self, key, log_fn=None, cancel_event=None):
@@ -887,7 +888,7 @@ class RestoreJobEdgeTests(_QueueWindowCase):
         logged = []
         win.log = logged.append
 
-        class _Model:
+        class _Model(PerKeyDeleteFake):
             bucket = "bkt"
 
             def delete(self, key, **kw):

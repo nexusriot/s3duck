@@ -83,7 +83,8 @@ class ExternalEditMixin:
                     f"{key} is too large to edit this way "
                     f"(the limit is {self.EXTERNAL_EDIT_LIMIT // (1024 * 1024)} MiB).")
             etag = clone.normalize_etag(head.get("ETag"))
-            clone.download_file(key, path, folder)
+            # The HEAD above already said how big it is.
+            clone.download_file(key, path, folder, size=size)
             after = clone.normalize_etag(
                 clone.object_properties(key).get("ETag"))
             if after != etag:

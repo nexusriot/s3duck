@@ -3438,6 +3438,10 @@ class MainWindow(
         clone = self.data_model.clone_for_worker()
         keys = [(name, key, is_folder) for name, key, is_folder in items]
 
+        # Kept from the measuring pass so the download that follows does
+        # not ask each file's size all over again.
+        sizes = {}
+
         def _measure(_w):
             total = 0
             for _name, key, is_folder in keys:
@@ -3445,7 +3449,8 @@ class MainWindow(
                     for _k, size in clone.get_keys(key):
                         total += int(size or 0)
                 else:
-                    total += int(clone.get_size(key) or 0)
+                    sizes[key] = int(clone.get_size(key) or 0)
+                    total += sizes[key]
             return total
 
         total, exc = self._run_with_progress("Measuring selection…", _measure)
@@ -3477,7 +3482,8 @@ class MainWindow(
                     paths.append(os.path.join(tmp_dir, name))
                 else:
                     out = os.path.join(tmp_dir, name)
-                    clone.download_file(key, out, tmp_dir)
+                    clone.download_file(key, out, tmp_dir,
+                                        size=sizes.get(key))
                     paths.append(out)
             return paths
 

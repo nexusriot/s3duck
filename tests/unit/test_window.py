@@ -37,6 +37,7 @@ from s3duck import SettingsItem, preselect_row
 from settings_store import SettingsStore
 from ui.window.watch import WatchSkipped, scan_watch_pass
 from tests.support import (
+    PerKeyDeleteFake,
     MIN_APP_SOURCES, PROJECT_ROOT, _FakeRunningThread, _RecordingDest,
     _StubModel, _ensure_qapp, make_main_window, make_model, patch_app_wide,
     read_app_sources,
@@ -1611,7 +1612,7 @@ class MainWindowBatchTests(unittest.TestCase):
     def test_a_real_delete_arms_undo(self):
         """The arming happens in the transfer-finished handler, so drive an
         actual delete job rather than calling the recorder directly."""
-        class FakeDeleter:
+        class FakeDeleter(PerKeyDeleteFake):
             def delete(self, key, log_fn=None, cancel_event=None):
                 return True
 
@@ -3981,7 +3982,7 @@ class ListingConsistencyTests(unittest.TestCase):
         for error, status in ((RuntimeError("failed after first delete"), "error"),
                               (TransferCancelled("cancelled"), "cancelled")):
             with self.subTest(status=status):
-                class PartialDeleter:
+                class PartialDeleter(PerKeyDeleteFake):
                     def delete(self, key, log_fn=None, cancel_event=None):
                         raise error
 

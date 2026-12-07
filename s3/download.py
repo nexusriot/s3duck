@@ -1,6 +1,7 @@
 """Getting bytes out, and proving they arrived intact.
 """
 
+import botocore.client
 import botocore.exceptions
 import errno
 import hashlib
@@ -9,6 +10,11 @@ import os
 import socket
 import ssl
 import threading
+from boto3.exceptions import RetriesExceededError
+from boto3.s3.transfer import (
+    BaseSubscriber, ProgressCallbackInvoker, S3TransferRetriesExceededError,
+    TransferManager,
+)
 from core.errors import DownloadIncomplete, TransferCancelled
 from core.integrity import etag_is_opaque
 from s3.common import (
@@ -42,6 +48,37 @@ def _is_per_file_write_error(exc) -> bool:
     return (isinstance(exc, OSError)
             and not isinstance(exc, _NOT_A_LOCAL_WRITE)
             and exc.errno not in _DISK_WIDE_ERRNOS)
+
+
+def _known_size(size):
+    """*size* as an int when it is one, else None (unknown)."""
+    if size is None or isinstance(size, bool):
+        return None
+    try:
+        value = int(size)
+    except (TypeError, ValueError):
+        return None
+    return value if value >= 0 else None
+
+
+class _KnownSize(BaseSubscriber):
+    """
+    An s3transfer subscriber that tells the transfer what the listing knew.
+
+    s3transfer skips its HeadObject only when both the size and an ETag are
+    provided. The ETag is used solely to pin ranged GETs, and this is only
+    ever attached to an object below the multipart threshold -- one plain
+    GET -- so an empty one is enough to say "no HEAD needed".
+    """
+
+    def __init__(self, size):
+        self.size = int(size)
+
+    def on_queued(self, future, **_kwargs):
+        future.meta.provide_transfer_size(self.size)
+        provide_etag = getattr(future.meta, "provide_object_etag", None)
+        if provide_etag is not None:
+            provide_etag("")
 
 
 class DownloadMixin:
@@ -109,11 +146,17 @@ class DownloadMixin:
             checksum.pop("response_algorithms", None)
 
     def download_file(self, key: str, local_name: str, folder_path: str,
-                      progress_cb=None, cancel_event=None, log_fn=None):
+                      progress_cb=None, cancel_event=None, log_fn=None,
+                      size=None, entries=None):
         """
         Download a single file or a whole prefix.
         - If local_name is truthy: single object -> local_name
         - Else: prefix -> recreate directory tree under folder_path/<basename(prefix)>/
+
+        *size* is the object's size when the caller's listing already knows
+        it: a small object then costs one GET instead of a HEAD and a GET.
+        *entries* is the ``[(key, size), ...]`` listing of the prefix when
+        the caller has just made it, so a folder is not listed twice.
         Supports cancellation via cancel_event (threading.Event).
         Automatically retries once per file on region/endpoint errors.
         """
@@ -123,15 +166,11 @@ class DownloadMixin:
             def _do():
                 require_safe_local_destination(
                     folder_path or os.path.dirname(out_path), out_path)
-                self.client.download_file(
-                    bucket,
-                    k,
-                    out_path,
-                    Callback=_BotoProgressAdapter(
+                self._managed_download(
+                    bucket, k, out_path, size,
+                    _BotoProgressAdapter(
                         size, k, progress_cb, cancel_event=cancel_event,
-                        limiter=self.rate_limiter),
-                    Config=self.transfer_cfg_download,
-                )
+                        limiter=self.rate_limiter))
             try:
                 _do()
             except TransferCancelled:
@@ -145,11 +184,13 @@ class DownloadMixin:
                 _do()
 
         if not local_name:
-            entries = []
-            for k, size in self.get_keys(prefix_of(key), log_fn=log_fn):
-                if cancel_event is not None and cancel_event.is_set():
-                    raise TransferCancelled("cancelled")
-                entries.append((k, size))
+            if entries is None:
+                entries = []
+                for k, entry_size in self.get_keys(prefix_of(key),
+                                                   log_fn=log_fn):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise TransferCancelled("cancelled")
+                    entries.append((k, entry_size))
 
             plan = plan_prefix_download(key, folder_path, entries)
             if os.path.abspath(plan.base_dir) != os.path.abspath(folder_path):
@@ -221,9 +262,41 @@ class DownloadMixin:
         if folder_path:
             require_safe_local_destination(folder_path, local_name)
 
-        self._download_object(key, local_name, progress_cb=progress_cb,
+        self._download_object(key, local_name, size=_known_size(size),
+                              progress_cb=progress_cb,
                               cancel_event=cancel_event, log_fn=log_fn,
                               fetch=_download_one, local_root=folder_path)
+
+    def _managed_download(self, bucket, key, out_path, size, callback):
+        """
+        One object through s3transfer, without its HEAD when we can spare it.
+
+        ``client.download_file`` always opens with a HeadObject to learn the
+        size, so every small file of a folder download cost two requests
+        while the listing it came from had already said how big it was.
+        A size we already know, for an object small enough to be fetched
+        with one GET, is handed to the transfer instead; s3transfer then
+        goes straight to the GetObject. Above the multipart threshold the
+        HEAD stays: it is what pins the ranged GETs to one ETag.
+        """
+        config = self.transfer_cfg_download
+        known = _known_size(size)
+        if (known is None or known >= int(config.multipart_threshold)
+                or not isinstance(self.client, botocore.client.BaseClient)):
+            self.client.download_file(bucket, key, out_path,
+                                      Callback=callback, Config=config)
+            return
+        with TransferManager(self.client, config) as manager:
+            future = manager.download(
+                bucket, key, out_path,
+                subscribers=[_KnownSize(known),
+                             ProgressCallbackInvoker(callback)])
+            try:
+                future.result()
+            except S3TransferRetriesExceededError as exc:
+                # What client.download_file raises, so the transient-error
+                # handling downstream sees the same type on both routes.
+                raise RetriesExceededError(exc.last_exception) from exc
 
     def _download_object(self, key, out_path, size=None, progress_cb=None,
                          cancel_event=None, log_fn=None, fetch=None,

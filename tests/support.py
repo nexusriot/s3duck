@@ -908,3 +908,39 @@ class _StubWindowCase(unittest.TestCase):
 
     def _pump(self, pred, timeout=5):
         return _pump(self.app, pred, timeout)
+
+
+class PerKeyDeleteFake:
+    """Model's batch-delete entry points, spelled through a fake's delete().
+
+    The worker hands a selection to delete_keys / delete_exact so the real
+    Model can send DeleteObjects batches. A fake that records one delete()
+    per key keeps recording exactly that, so the tests that check which
+    keys went and which cancel event travelled with them still hold.
+    """
+
+    def delete_keys(self, keys, log_fn=None, cancel_event=None, done_cb=None):
+        for index, key in enumerate(keys):
+            if not key:
+                continue
+            self.delete(key, log_fn=log_fn, cancel_event=cancel_event)
+            if done_cb is not None:
+                done_cb(index)
+        return True
+
+    def delete_exact(self, keys, log_fn=None, cancel_event=None):
+        for key in keys:
+            self.delete(key, log_fn=log_fn, cancel_event=cancel_event)
+        return True
+
+
+def per_key_delete_namespace(namespace):
+    """The same two entry points on a SimpleNamespace fake."""
+    namespace.delete_keys = (
+        lambda keys, log_fn=None, cancel_event=None, done_cb=None:
+        PerKeyDeleteFake.delete_keys(namespace, keys, log_fn, cancel_event,
+                                     done_cb))
+    namespace.delete_exact = (
+        lambda keys, log_fn=None, cancel_event=None:
+        PerKeyDeleteFake.delete_exact(namespace, keys, log_fn, cancel_event))
+    return namespace

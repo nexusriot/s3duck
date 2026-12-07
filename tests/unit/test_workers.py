@@ -19,6 +19,7 @@ from PyQt6.QtCore import QObject, QSettings, QThread, Qt
 from main_window import Worker
 from model import ObjectExists, TransferCancelled
 from tests.support import (
+    PerKeyDeleteFake, per_key_delete_namespace,
     _ensure_qapp,
     _StubModel,
     FakeS3Client,
@@ -165,7 +166,7 @@ class CopyRowsCarryTheStorageClassTests(unittest.TestCase):
     def setUpClass(cls):
         cls._app = _ensure_qapp()
 
-    class _Recorder:
+    class _Recorder(PerKeyDeleteFake):
         def __init__(self):
             self.copies = []
             self.prefixes = []
@@ -228,7 +229,7 @@ class CancellableDeleteTests(unittest.TestCase):
     def setUpClass(cls):
         cls._app = _ensure_qapp()
 
-    class _Recorder:
+    class _Recorder(PerKeyDeleteFake):
         def __init__(self):
             self.events = []
 
@@ -907,7 +908,8 @@ class MoveOverlapSafetyTests(unittest.TestCase):
         cls._app = _ensure_qapp()
 
     def _worker(self, job, **calls):
-        model = types.SimpleNamespace(bucket="b", **calls)
+        model = per_key_delete_namespace(
+            types.SimpleNamespace(bucket="b", **calls))
         worker = Worker(model, job)
         errors = []
         worker.error.connect(errors.append)
@@ -964,7 +966,7 @@ class SyncWorkerTests(unittest.TestCase):
     def setUpClass(cls):
         cls._app = _ensure_qapp()
 
-    class FakeModel:
+    class FakeModel(PerKeyDeleteFake):
         def __init__(self):
             self.uploads = []
             self.downloads = []
@@ -975,7 +977,7 @@ class SyncWorkerTests(unittest.TestCase):
             self.uploads.append((local, key))
 
         def download_file(self, key, local, folder, progress_cb=None,
-                          cancel_event=None, log_fn=None):
+                          cancel_event=None, log_fn=None, size=None):
             self.downloads.append((key, local))
 
         # Model.delete takes a cancel_event, and the worker passes one so a
@@ -1395,6 +1397,8 @@ class _QueueWindowMixin:
                     raise RuntimeError("AccessDenied")
                 deleted.append((model.bucket, key))
             model.delete = delete
+            # The batch entry points go through that delete() as well.
+            per_key_delete_namespace(model)
             return model
 
         return patch.object(type(win.data_model), "clone_for_worker", clone)
@@ -1657,7 +1661,7 @@ class AutoRetryReallyOnceTests(_QueueWindowMixin, unittest.TestCase):
             {"Error": {"Code": "SlowDown", "Message": "Please reduce"},
              "ResponseMetadata": {"HTTPStatusCode": 503}}, "DeleteObject")
 
-        class Clone:
+        class Clone(PerKeyDeleteFake):
             parallel_files = 1
             # A re-queue captures the bucket off the source model it carries.
             bucket = "bkt"
@@ -1806,7 +1810,7 @@ class MoveRefusesToOverwriteItsOwnSourcesTests(unittest.TestCase):
     def setUpClass(cls):
         cls._app = _ensure_qapp()
 
-    class _Bucket:
+    class _Bucket(PerKeyDeleteFake):
         bucket = "bkt"
 
         def __init__(self, objects):
@@ -1887,7 +1891,7 @@ class SyncLocalDeleteFailureTests(unittest.TestCase):
     def setUpClass(cls):
         cls._app = _ensure_qapp()
 
-    class _Model:
+    class _Model(PerKeyDeleteFake):
         parallel_files = 1
 
         def __init__(self):

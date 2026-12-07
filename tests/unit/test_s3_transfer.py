@@ -25,6 +25,7 @@ from model import (
 )
 from s3.download import ObjectChangedDuringDownload
 from tests.support import (
+    PerKeyDeleteFake,
     FakeS3Client, _ConditionalPutClient, _CopyPartClient, _FakePaginator,
     _MultipartClient, _PrefixDownloadClient, _RangedClient, _client_error,
     _dt, _ensure_qapp, make_model,
@@ -2342,7 +2343,7 @@ class CrossBucketCopyMoveTests(unittest.TestCase):
     def setUpClass(cls):
         cls._app = _ensure_qapp()
 
-    class FakeModel:
+    class FakeModel(PerKeyDeleteFake):
         def __init__(self):
             self.copies = []
             self.prefixes = []

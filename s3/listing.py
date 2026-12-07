@@ -31,6 +31,19 @@ def expecting_region(exc) -> str:
     return rest[:end].strip() if end != -1 else ""
 
 
+def _outermost_prefixes(prefixes) -> list:
+    """*prefixes* without those another one in the set already contains.
+
+    "" (the bucket root) contains everything, so it alone survives when
+    present.
+    """
+    kept = []
+    for prefix in sorted(set(prefixes), key=len):
+        if not any(prefix.startswith(outer) for outer in kept):
+            kept.append(prefix)
+    return kept
+
+
 class ListingMixin:
     """Reading what is in a bucket or under a prefix.
     """
@@ -393,7 +406,10 @@ class ListingMixin:
         prefixes = set()
         for key in files:
             prefixes.add(key.rsplit("/", 1)[0] + "/" if "/" in key else "")
-        for prefix in prefixes:
+        # The listings are recursive, so one of "a/" already holds every key
+        # under "a/b/": listing both read the subtree twice. Only prefixes
+        # with no ancestor in the set are listed.
+        for prefix in _outermost_prefixes(prefixes):
             for k, _size in self.get_keys(prefix):
                 if k in files:
                     found.add(k)

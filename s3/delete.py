@@ -7,6 +7,21 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 
 
+def _xml_safe(text) -> bool:
+    """Whether *text* can travel inside an XML 1.0 document at all.
+
+    Tab, LF and CR are legal (botocore escapes them); the other C0 controls,
+    U+FFFE/U+FFFF and lone surrogates are not, however they are escaped.
+    """
+    for ch in str(text):
+        code = ord(ch)
+        if code < 0x20 and ch not in "\t\n\r":
+            return False
+        if 0xD800 <= code <= 0xDFFF or code in (0xFFFE, 0xFFFF):
+            return False
+    return True
+
+
 class DeleteMixin:
     """Deleting objects, versions, prefixes and whole buckets.
     """
@@ -102,7 +117,16 @@ class DeleteMixin:
                 return
             batch, pending = pending, []
             resp = None
-            if not one_by_one:
+            # Keys XML cannot carry would get the whole batch refused as
+            # MalformedXML, and the bucket could then never be emptied;
+            # see _delete_batch.
+            unsendable = [e for e in batch if not _xml_safe(e["Key"])]
+            for entry in unsendable:
+                _check_cancel()
+                bucket_client.delete_object(Bucket=bucket_name, **entry)
+            deleted += len(unsendable)
+            batch = [e for e in batch if _xml_safe(e["Key"])]
+            if not one_by_one and batch:
                 try:
                     resp = bucket_client.delete_objects(
                         Bucket=bucket_name,
@@ -240,6 +264,19 @@ class DeleteMixin:
         """
         if not keys:
             return
+        # A key S3 accepts can still hold a character XML 1.0 cannot carry
+        # (U+0001, say). DeleteObjects is an XML body, so one such key made
+        # the server refuse the WHOLE batch as MalformedXML: a folder holding
+        # it could not be deleted at all, and a move of it copied everything
+        # and then removed nothing. Those keys go one at a time; the rest
+        # stay batched.
+        unsendable = [k for k in keys if not _xml_safe(k)]
+        if unsendable:
+            for k in unsendable:
+                self._delete_one(k, log_fn=log_fn)
+            keys = [k for k in keys if _xml_safe(k)]
+            if not keys:
+                return
         payload = {"Objects": [{"Key": k} for k in keys], "Quiet": True}
 
         def _do():
@@ -299,6 +336,45 @@ class DeleteMixin:
         if cancel_event is not None and cancel_event.is_set():
             raise TransferCancelled("cancelled")
         self._delete_batch(batch, log_fn=log_fn)
+        return True
+
+    def delete_keys(self, keys, log_fn=None, cancel_event=None, done_cb=None):
+        """
+        Delete a selection: every file key in DeleteObjects batches, every
+        folder key (trailing "/") as the prefix walk delete() makes.
+
+        Deleting twenty selected files was twenty DeleteObject round trips;
+        here it is one request. *done_cb(index)* is told the position in
+        *keys* of each entry once it is gone, so a caller that tracks rows
+        can still tell a resume which ones are finished.
+        """
+        self._guard_write()
+        if not self.bucket:
+            raise ValueError("Bucket is empty; select a bucket first")
+
+        def _cancelled():
+            return cancel_event is not None and cancel_event.is_set()
+
+        files = []
+        for index, key in enumerate(keys):
+            if not key:
+                continue
+            if str(key).endswith("/"):
+                if _cancelled():
+                    raise TransferCancelled("cancelled")
+                self.delete(key, log_fn=log_fn, cancel_event=cancel_event)
+                if done_cb is not None:
+                    done_cb(index)
+            else:
+                files.append((index, key))
+        for start in range(0, len(files), self.DELETE_BATCH_SIZE):
+            if _cancelled():
+                raise TransferCancelled("cancelled")
+            chunk = files[start:start + self.DELETE_BATCH_SIZE]
+            self._delete_batch([key for _i, key in chunk], log_fn=log_fn)
+            if done_cb is not None:
+                for index, _key in chunk:
+                    done_cb(index)
         return True
 
     def delete(self, key, log_fn=None, cancel_event=None) -> bool:

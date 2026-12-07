@@ -16,6 +16,7 @@ import argparse
 import getpass
 import os
 import sys
+import threading
 
 from PyQt6.QtCore import QSettings
 
@@ -24,7 +25,7 @@ from core.sync_plan import (
     LOCAL_DELETE_FLOOR, LOCAL_DELETE_RATIO, build_exclude_matcher,
     build_sync_plan, local_delete_guard, summarize_sync_plan,
 )
-from model import FSObjectType, Model, safe_local_path
+from model import FSObjectType, Model, run_parallel, safe_local_path
 from profile_switcher import decrypt_profile, load_profiles
 from utils import (
     CredentialError, CredentialStore, restrict_config_dir,
@@ -190,10 +191,29 @@ class Cli:
         self.out = out or sys.stdout
         self.err = err or sys.stderr
         self._factory = model_factory or (lambda bucket: model_for_args(args, bucket))
+        # Transfers run several files at once; one line at a time on stdout.
+        self._print_lock = threading.Lock()
 
     def say(self, text):
         if not self.args.quiet:
-            print(text, file=self.out)
+            with self._print_lock:
+                print(text, file=self.out)
+
+    def warn(self, text):
+        with self._print_lock:
+            self.err.write(text)
+
+    @staticmethod
+    def _workers(model) -> int:
+        """Files in flight at once: the profile's parallel-files setting.
+
+        One at a time made a folder of small files cost a full round trip
+        per file back to back; the window has always run several.
+        """
+        try:
+            return max(1, int(getattr(model, "parallel_files", 1) or 1))
+        except (TypeError, ValueError):
+            return 1
 
     def model(self, bucket=""):
         model = self._factory(bucket)
@@ -247,10 +267,13 @@ class Cli:
                 raise CliError(f"{src} is a folder; use -r", EXIT_USAGE)
             prefix = key if key.endswith("/") or not key else key + "/"
             tree = scan_local_tree(src, strict=True)
-            for rel in sorted(tree):
+
+            def _one(rel):
                 self.say(f"upload {rel} -> s3://{bucket}/{prefix}{rel}")
                 model.upload_file(os.path.join(src, *rel.split("/")),
                                   prefix + rel)
+
+            run_parallel(sorted(tree), _one, self._workers(model))
             return EXIT_OK
         if not key or key.endswith("/"):
             key += os.path.basename(src)
@@ -270,15 +293,24 @@ class Cli:
                 # nightly backup that copies nothing and reports success.
                 raise CliError(f"nothing found under s3://{bucket}/{prefix}")
             failed = 0
+            todo = []
             for rel in sorted(tree):
                 path = safe_local_path(dst, rel)
                 if not path:
-                    self.err.write(f"skipped (escapes {dst}): {rel}\n")
+                    self.warn(f"skipped (escapes {dst}): {rel}\n")
                     failed += 1
                     continue
+                todo.append((rel, path))
+
+            def _one(item):
+                rel, path = item
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 self.say(f"download s3://{bucket}/{prefix}{rel} -> {path}")
-                model.download_file(prefix + rel, path, dst)
+                # The listing's size spares each small file its HEAD.
+                model.download_file(prefix + rel, path, dst,
+                                    size=tree[rel][0])
+
+            run_parallel(todo, _one, self._workers(model))
             return EXIT_FAILED if failed else EXIT_OK
         if os.path.isdir(dst):
             target = os.path.join(dst, os.path.basename(key))
@@ -336,6 +368,9 @@ class Cli:
                      f"{len(actions)} change(s); {summary}")
             return EXIT_OK
         failed = 0
+        failed_lock = threading.Lock()
+        transfers = []
+        remote_deletes = []
         for action in actions:
             rel, kind = action["rel"], action["action"]
             # The containment check guards what is WRITTEN or REMOVED here.
@@ -345,25 +380,49 @@ class Cli:
             if kind in ("download", "delete_local"):
                 path = safe_local_path(local, rel)
                 if not path:
-                    self.err.write(f"skipped (escapes {local}): {rel}\n")
+                    self.warn(f"skipped (escapes {local}): {rel}\n")
                     failed += 1
                     continue
             else:
                 path = os.path.join(local, *rel.split("/"))
+            if kind == "delete_remote":
+                remote_deletes.append(rel)
+            else:
+                transfers.append((rel, kind, path))
+
+        def _one(item):
+            nonlocal failed
+            rel, kind, path = item
             try:
                 self.say(f"{kind} {rel}")
                 if kind == "upload":
                     model.upload_file(path, prefix + rel)
                 elif kind == "download":
                     os.makedirs(os.path.dirname(path), exist_ok=True)
-                    model.download_file(prefix + rel, path, local)
-                elif kind == "delete_remote":
-                    model.delete(prefix + rel)
+                    known = remote_tree.get(rel)
+                    model.download_file(prefix + rel, path, local,
+                                        size=known[0] if known else None)
                 elif kind == "delete_local":
                     os.remove(path)
             except Exception as exc:
-                failed += 1
-                self.err.write(f"{kind} {rel} failed: {exc}\n")
+                with failed_lock:
+                    failed += 1
+                self.warn(f"{kind} {rel} failed: {exc}\n")
+
+        run_parallel(transfers, _one, self._workers(model))
+        if remote_deletes:
+            # One DeleteObjects per thousand extras, not a request each.
+            for rel in remote_deletes:
+                self.say(f"delete_remote {rel}")
+            gone = set()
+            try:
+                model.delete_keys([prefix + rel for rel in remote_deletes],
+                                  done_cb=gone.add)
+            except Exception as exc:
+                missed = len(remote_deletes) - len(gone)
+                failed += missed
+                self.warn(f"delete_remote failed for {missed} file(s): "
+                          f"{exc}\n")
         self.say(f"{len(actions) - failed} of {len(actions)} change(s) done")
         return EXIT_FAILED if failed else EXIT_OK
 
