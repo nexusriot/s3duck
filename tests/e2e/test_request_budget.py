@@ -12,6 +12,7 @@ carry, sizes that went stale between the listing and the download.
 """
 
 import collections
+from concurrent.futures import ThreadPoolExecutor
 import os
 import tempfile
 import threading
@@ -95,6 +96,43 @@ class ModelRequestBudgetTests(ServerCase):
         self.counter.reset()
         found = self.model.existing_keys(["ow/a", "ow/s/b", "ow/s/t/c"])
         self.assertEqual(found, {"ow/a", "ow/s/b"})
+        self.assertEqual(self.counter.snapshot(), {"ListObjectsV2": 1})
+
+    def _wide_folder(self):
+        """1,200 objects: more than one listing page. Seeded once."""
+        if getattr(type(self), "_wide_done", False):
+            return
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(lambda i: self.put(f"wide/o{i:05d}", b"x"),
+                          range(1200)))
+        type(self)._wide_done = True
+        self.counter.reset()
+
+    def test_overwrite_check_of_one_file_in_a_big_folder_is_one_request(self):
+        self._wide_folder()
+        self.counter.reset()
+        self.assertEqual(self.model.existing_keys(["wide/o00007"]),
+                         {"wide/o00007"})
+        self.assertEqual(self.model.existing_keys(["wide/o00007.bak"]), set())
+        self.assertEqual(self.counter.snapshot(), {"ListObjectsV2": 2})
+
+    def test_overwrite_check_of_a_few_files_does_not_page_a_big_folder(self):
+        self._wide_folder()
+        self.counter.reset()
+        found = self.model.existing_keys(
+            ["wide/o00001", "wide/o01199", "wide/absent"])
+        self.assertEqual(found, {"wide/o00001", "wide/o01199"})
+        # first page, then one probe per key still unknown (<= 2 here)
+        self.assertLessEqual(self.counter.snapshot()["ListObjectsV2"], 3)
+
+    def test_overwrite_check_of_a_tree_of_leaf_folders_is_one_listing(self):
+        keys = [f"tr/d{d}/s{s}/f{i}" for d in range(3) for s in range(2)
+                for i in range(5)]
+        for k in keys:
+            self.put(k)
+        self.counter.reset()
+        found = self.model.existing_keys(keys + ["tr/d0/s0/new"])
+        self.assertEqual(found, set(keys))
         self.assertEqual(self.counter.snapshot(), {"ListObjectsV2": 1})
 
     def test_a_size_that_went_stale_still_downloads_every_byte(self):

@@ -342,8 +342,10 @@ class UndeleteTests(unittest.TestCase):
         restored = self.m.undelete("dir/a.txt")
         self.assertEqual(restored, 1)
         self.assertEqual(
-            c.calls_of("delete_object"),
-            [{"Bucket": "b", "Key": "dir/a.txt", "VersionId": "dm-new"}],
+            c.calls_of("delete_objects"),
+            [{"Bucket": "b", "Delete": {"Objects": [
+                {"Key": "dir/a.txt", "VersionId": "dm-new"}],
+                "Quiet": True}}],
         )
 
     def test_prefix_restores_everything_underneath(self):
@@ -351,7 +353,8 @@ class UndeleteTests(unittest.TestCase):
         self.m._client = c
         restored = self.m.undelete("dir/")
         self.assertEqual(restored, 2)
-        keys = {kw["Key"] for kw in c.calls_of("delete_object")}
+        keys = {o["Key"] for kw in c.calls_of("delete_objects")
+                for o in kw["Delete"]["Objects"]}
         self.assertEqual(keys, {"dir/a.txt", "dir/b.txt"})
 
     def test_unversioned_bucket_restores_nothing(self):

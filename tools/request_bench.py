@@ -161,6 +161,25 @@ def list_folder_2500(b):
 
 
 @scenario
+def overwrite_check_one_file_in_big_folder(b):
+    model = b.model()
+    with Measure() as m:
+        found = model.existing_keys(["big-folder/o00007"])
+    assert found == {"big-folder/o00007"}, found
+    return "overwrite check: 1 file, folder of 2500", m, ""
+
+
+@scenario
+def overwrite_check_three_in_big_folder(b):
+    model = b.model()
+    with Measure() as m:
+        found = model.existing_keys(
+            ["big-folder/o00007", "big-folder/o02499", "big-folder/nope"])
+    assert len(found) == 2, found
+    return "overwrite check: 3 files, folder of 2500", m, ""
+
+
+@scenario
 def upload_tree(b):
     model = b.model()
     src = os.path.join(b.tmp, "src")
@@ -386,6 +405,29 @@ def cli_cp_up_file(b):
         rc = s3duck_cli.main(argv, out=open(os.devnull, "w"))
     assert rc == 0
     return "cli cp single upload", m, ""
+
+
+@scenario
+def undelete_folder(b):
+    # Versioning is a bucket property: use a bucket of its own.
+    name = unique_bucket("benchv")
+    b.setup_client.create_bucket(Bucket=name)
+    try:
+        b.setup_client.put_bucket_versioning(
+            Bucket=name, VersioningConfiguration={"Status": "Enabled"})
+        body = os.urandom(64)
+        with ThreadPoolExecutor(16) as pool:
+            list(pool.map(lambda i: b.setup_client.put_object(
+                Bucket=name, Key=f"gone/f{i:04d}", Body=body), range(300)))
+        model = make_model(bucket=name)
+        model.enter_bucket(name)
+        model.delete("gone/")
+        with Measure() as m:
+            n = model.undelete("gone/")
+        assert n == 300, n
+        return "undo delete of folder of 300 (versioned)", m, f"{n} restored"
+    finally:
+        purge_bucket(b.setup_client, name)
 
 
 @scenario

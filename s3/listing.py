@@ -44,6 +44,21 @@ def _outermost_prefixes(prefixes) -> list:
     return kept
 
 
+def _common_folder(prefixes):
+    """The deepest folder ("a/b/") that holds every prefix, or None.
+
+    None when they share nothing but the bucket root: a listing of the
+    root reads the whole bucket, which no budget makes a good bet.
+    """
+    parts = [p.split("/")[:-1] for p in prefixes]
+    common = []
+    for level in zip(*parts):
+        if len(set(level)) != 1:
+            break
+        common.append(level[0])
+    return "/".join(common) + "/" if common else None
+
+
 class ListingMixin:
     """Reading what is in a bucket or under a prefix.
     """
@@ -409,10 +424,103 @@ class ListingMixin:
         # The listings are recursive, so one of "a/" already holds every key
         # under "a/b/": listing both read the subtree twice. Only prefixes
         # with no ancestor in the set are listed.
-        for prefix in _outermost_prefixes(prefixes):
-            for k, _size in self.get_keys(prefix):
-                if k in files:
-                    found.add(k)
+        outer = _outermost_prefixes(prefixes)
+        shared = _common_folder(outer) if len(outer) >= 3 else None
+        if shared is not None:
+            # Sibling folders (a tree's leaf directories) each cost a
+            # listing of their own. One listing of the parent answers for
+            # all of them when it is small -- the usual case -- and is
+            # abandoned at half the requests the separate ones would cost
+            # when it is not, so the merge can never be the expensive side.
+            budget = max(1, len(outer) // 2)
+            targets = {k for k in files if k.startswith(shared)}
+            done, hits = self._scan_pages(shared, targets, budget)
+            if done:
+                return found | hits
+            found |= hits
+            files = files - hits
+        for prefix in outer:
+            targets = {k for k in files if k.startswith(prefix)}
+            if targets:
+                found |= self._existing_under(prefix, targets)
+        return found
+
+    def _scan_pages(self, prefix, targets, max_pages):
+        """
+        List *prefix* for at most *max_pages* pages, looking for *targets*.
+
+        ``(complete, found)``: *complete* is False when the budget ran out
+        before the listing did, in which case *found* is only what the pages
+        read so far held.
+        """
+        found = set()
+        token = None
+        for _page in range(max_pages):
+            params = {"Bucket": self.bucket, "Prefix": prefix}
+            if token:
+                params["ContinuationToken"] = token
+            resp = self.client.list_objects_v2(**params)
+            for obj in resp.get("Contents") or []:
+                if obj.get("Key") in targets:
+                    found.add(obj["Key"])
+            token = resp.get("NextContinuationToken")
+            if not resp.get("IsTruncated") or not token:
+                return True, found
+        return False, found
+
+    # Past this many still-unanswered keys, reading on is cheaper than
+    # asking about each one.
+    EXISTENCE_PROBE_LIMIT = 8
+
+    def _object_exists(self, key) -> bool:
+        """One request, a few bytes: does this exact key exist.
+
+        A listing of Prefix=key sorts the key itself before anything that
+        merely extends it ("a.txt" before "a.txt.bak"), so MaxKeys=1 is
+        enough. A listing rather than a HEAD, so the answer needs the same
+        permission the rest of the overwrite check already does.
+        """
+        resp = self.client.list_objects_v2(
+            Bucket=self.bucket, Prefix=key, MaxKeys=1)
+        return any(obj.get("Key") == key
+                   for obj in resp.get("Contents") or [])
+
+    def _existing_under(self, prefix, targets) -> set:
+        """
+        Which of *targets* (keys under *prefix*) exist.
+
+        Reading the whole subtree to settle a handful of keys is what made
+        one upload into a big folder cost a page per thousand objects it
+        did not care about: the first page answers for a small folder, and
+        when the folder turns out to be large the few keys still unknown are
+        asked about one by one rather than paging on through the rest.
+        """
+        if len(targets) == 1:
+            (only,) = targets
+            return {only} if self._object_exists(only) else set()
+        found = set()
+        pending = set(targets)
+        token = None
+        while pending:
+            params = {"Bucket": self.bucket, "Prefix": prefix}
+            if token:
+                params["ContinuationToken"] = token
+            resp = self.client.list_objects_v2(**params)
+            for obj in resp.get("Contents") or []:
+                key = obj.get("Key")
+                if key in pending:
+                    pending.discard(key)
+                    found.add(key)
+            if not resp.get("IsTruncated"):
+                return found
+            token = resp.get("NextContinuationToken")
+            if not token:
+                return found
+            if len(pending) <= self.EXISTENCE_PROBE_LIMIT:
+                for key in sorted(pending):
+                    if self._object_exists(key):
+                        found.add(key)
+                return found
         return found
 
     def get_size(self, key):

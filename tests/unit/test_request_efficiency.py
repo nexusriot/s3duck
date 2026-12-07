@@ -19,7 +19,7 @@ from botocore.stub import Stubber
 
 from core.errors import TransferCancelled
 from s3.delete import _xml_safe
-from s3.listing import _outermost_prefixes
+from s3.listing import _common_folder, _outermost_prefixes
 from tests.support import FakeS3Client, _ensure_qapp, make_model
 from workers.transfer import Worker
 
@@ -197,7 +197,7 @@ class OverwriteCheckPrefixesTests(unittest.TestCase):
             ("t/a", 1), ("t/s/b", 1))}])
         found = _model(c).existing_keys(["t/a", "t/s/b", "t/s/u/c"])
         self.assertEqual(found, {"t/a", "t/s/b"})
-        self.assertEqual(len(c.calls_of("get_paginator")), 1)
+        self.assertEqual(len(c.calls_of("list_objects_v2")), 1)
 
 
 class KnownSizeDownloadTests(unittest.TestCase):
@@ -290,3 +290,103 @@ class SyncDownloadPassesSizeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _PagedClient(FakeS3Client):
+    """A bucket that serves its listing a page at a time, like S3 does."""
+
+    def __init__(self, keys, page=1000):
+        super().__init__()
+        self.keys = sorted(keys)
+        self.page = page
+
+    def list_objects_v2(self, **kw):
+        self.calls.append(("list_objects_v2", kw))
+        prefix = kw.get("Prefix") or ""
+        limit = min(int(kw.get("MaxKeys") or 1000), self.page)
+        start = int(kw.get("ContinuationToken") or 0)
+        hits = [k for k in self.keys if k.startswith(prefix)]
+        chunk = hits[start:start + limit]
+        out = {"Contents": [{"Key": k, "Size": 1} for k in chunk],
+               "KeyCount": len(chunk),
+               "IsTruncated": start + limit < len(hits)}
+        if out["IsTruncated"]:
+            out["NextContinuationToken"] = str(start + limit)
+        return out
+
+
+class ExistenceCheckInABigFolderTests(unittest.TestCase):
+    """One upload into a folder of thousands used to read every page of it."""
+
+    def _bucket(self, n=5000):
+        return [f"big/o{i:05d}" for i in range(n)]
+
+    def test_one_file_is_one_probe_however_big_the_folder(self):
+        c = _PagedClient(self._bucket())
+        m = _model(c)
+        self.assertEqual(m.existing_keys(["big/o00042"]), {"big/o00042"})
+        self.assertEqual(m.existing_keys(["big/new.bin"]), set())
+        self.assertEqual(len(c.calls_of("list_objects_v2")), 2)
+
+    def test_a_probe_does_not_mistake_a_longer_name_for_the_key(self):
+        c = _PagedClient(["d/a.txt.bak"])
+        self.assertEqual(_model(c).existing_keys(["d/a.txt"]), set())
+
+    def test_a_few_files_stop_paging_after_the_first_page(self):
+        c = _PagedClient(self._bucket())
+        found = _model(c).existing_keys(
+            ["big/o00001", "big/o04999", "big/nope"])
+        self.assertEqual(found, {"big/o00001", "big/o04999"})
+        # one page, then one probe per key still unknown -- not 5 pages
+        self.assertLessEqual(len(c.calls_of("list_objects_v2")), 1 + 2)
+
+    def test_many_files_keep_reading_the_listing(self):
+        keys = self._bucket(3000)
+        c = _PagedClient(keys)
+        wanted = keys[::100] + ["big/zzz-absent"]       # 31 keys
+        found = _model(c).existing_keys(wanted)
+        self.assertEqual(found, set(keys[::100]))
+        self.assertEqual(len(c.calls_of("list_objects_v2")), 3)
+
+    def test_a_small_folder_is_still_one_request(self):
+        c = _PagedClient([f"s/f{i}" for i in range(20)])
+        found = _model(c).existing_keys(["s/f1", "s/f2", "s/x"])
+        self.assertEqual(found, {"s/f1", "s/f2"})
+        self.assertEqual(len(c.calls_of("list_objects_v2")), 1)
+
+    def test_siblings_in_two_folders_are_asked_per_folder(self):
+        c = _PagedClient(["a/x", "b/y"])
+        self.assertEqual(_model(c).existing_keys(["a/x", "b/z"]), {"a/x"})
+
+
+class SiblingFoldersShareOneListingTests(unittest.TestCase):
+
+    def test_common_folder(self):
+        self.assertEqual(_common_folder(["t/a/", "t/b/", "t/c/x/"]), "t/")
+        self.assertEqual(_common_folder(["t/a/b/", "t/a/c/"]), "t/a/")
+        self.assertIsNone(_common_folder(["a/", "b/"]))
+        self.assertIsNone(_common_folder(["", "a/"]))
+
+    def test_six_leaf_folders_are_one_request(self):
+        keys = [f"t/d{d}/s{s}/f{i}" for d in range(3) for s in range(2)
+                for i in range(20)]
+        c = _PagedClient(keys)
+        found = _model(c).existing_keys(keys[:5] + ["t/d0/s0/new"])
+        self.assertEqual(found, set(keys[:5]))
+        self.assertEqual(len(c.calls_of("list_objects_v2")), 1)
+
+    def test_a_huge_parent_gives_up_and_falls_back_to_per_folder(self):
+        # 6 folders, parent holds 6000 keys (6 pages) > budget of 3 pages
+        keys = [f"t/d{d}/f{i:04d}" for d in range(6) for i in range(1000)]
+        c = _PagedClient(keys)
+        wanted = [f"t/d{d}/f0007" for d in range(6)] + ["t/d3/none"]
+        found = _model(c).existing_keys(wanted)
+        self.assertEqual(found, {f"t/d{d}/f0007" for d in range(6)})
+        n = len(c.calls_of("list_objects_v2"))
+        self.assertLessEqual(n, 3 + 6 * 2, n)
+
+    def test_two_folders_are_not_merged(self):
+        c = _PagedClient(["t/a/x", "t/b/y"])
+        self.assertEqual(_model(c).existing_keys(["t/a/x", "t/b/z"]),
+                         {"t/a/x"})
+        self.assertEqual(len(c.calls_of("list_objects_v2")), 2)

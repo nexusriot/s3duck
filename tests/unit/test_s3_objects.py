@@ -1197,6 +1197,58 @@ class SelfCopyEncryptionTests(unittest.TestCase):
         m.set_object_metadata("big.bin", content_type="text/csv")
         _bucket, _key, kw = client.created[0]
         self.assertEqual(self._sse_of(kw), self.KMS_ARGS)
+class UndeleteBatchTests(unittest.TestCase):
+    """Undoing a folder delete was one DeleteObject per marker."""
+
+    def _go(self, n, client_cls=FakeS3Client):
+        markers = [{"Key": f"d/f{i}", "VersionId": f"dm{i}", "IsLatest": True}
+                   for i in range(n)]
+        m = make_model(bucket="b")
+        m._client = c = client_cls(versions_pages=[
+            {"DeleteMarkers": markers, "Versions": []}])
+        return m, c
+
+    def test_2500_markers_are_three_requests(self):
+        m, c = self._go(2500)
+        self.assertEqual(m.undelete("d/"), 2500)
+        self.assertEqual(len(c.calls_of("delete_objects")), 3)
+        self.assertEqual(c.calls_of("delete_object"), [])
+        sent = c.calls_of("delete_objects")[0]["Delete"]["Objects"][0]
+        self.assertEqual(sent, {"Key": "d/f0", "VersionId": "dm0"})
+
+    def test_a_backend_without_multi_delete_goes_one_by_one(self):
+        class NoMulti(FakeS3Client):
+            def delete_objects(self, **kw):
+                self.calls.append(("delete_objects", kw))
+                raise botocore.exceptions.ClientError(
+                    {"Error": {"Code": "NotImplemented"}}, "DeleteObjects")
+        m, c = self._go(3, NoMulti)
+        self.assertEqual(m.undelete("d/"), 3)
+        self.assertEqual(len(c.calls_of("delete_object")), 3)
+
+    def test_a_refused_entry_is_reported_not_counted(self):
+        class Refuses(FakeS3Client):
+            def delete_objects(self, **kw):
+                self.calls.append(("delete_objects", kw))
+                return {"Errors": [{"Key": "d/f1", "VersionId": "dm1",
+                                    "Code": "AccessDenied",
+                                    "Message": "no"}]}
+        m, c = self._go(3, Refuses)
+        with self.assertRaises(RuntimeError) as ctx:
+            m.undelete("d/")
+        self.assertIn("1 delete marker", str(ctx.exception))
+
+    def test_an_xml_unsafe_key_goes_alone(self):
+        m = make_model(bucket="b")
+        m._client = c = FakeS3Client(versions_pages=[{"DeleteMarkers": [
+            {"Key": "d/bad\x01", "VersionId": "a", "IsLatest": True},
+            {"Key": "d/ok", "VersionId": "b", "IsLatest": True}],
+            "Versions": []}])
+        self.assertEqual(m.undelete("d/"), 2)
+        self.assertEqual(len(c.calls_of("delete_object")), 1)
+        self.assertEqual(len(c.calls_of("delete_objects")), 1)
+
+
 class UndeleteSinceTests(unittest.TestCase):
     """Undo removes the markers the delete being undone wrote, not every
     newest marker under the prefix -- that also resurrected whatever had been
@@ -1215,6 +1267,12 @@ class UndeleteSinceTests(unittest.TestCase):
         return self.m._client
 
     @staticmethod
+    def _removed(client):
+        """Every entry sent to DeleteObjects, in order."""
+        return [o for kw in client.calls_of("delete_objects")
+                for o in kw["Delete"]["Objects"]]
+
+    @staticmethod
     def _marker(key, version_id, written):
         return {"Key": key, "VersionId": version_id, "IsLatest": True,
                 "LastModified": written}
@@ -1228,8 +1286,7 @@ class UndeleteSinceTests(unittest.TestCase):
         ])
         self.assertEqual(self.m.undelete("dir/", since=self.start), 1)
         self.assertEqual(
-            [kw["VersionId"] for kw in client.calls_of("delete_object")],
-            ["dm-now"])
+            [o["VersionId"] for o in self._removed(client)], ["dm-now"])
 
     def test_epoch_seconds_mean_the_same_moment(self):
         client = self._client([
@@ -1239,8 +1296,7 @@ class UndeleteSinceTests(unittest.TestCase):
         ])
         self.assertEqual(
             self.m.undelete("dir/", since=self.start.timestamp()), 1)
-        self.assertEqual(client.calls_of("delete_object")[0]["Key"],
-                         "dir/a.txt")
+        self.assertEqual(self._removed(client)[0]["Key"], "dir/a.txt")
 
     def test_one_second_timestamps_do_not_lose_the_first_marker(self):
         self._client([self._marker("a.txt", "dm",
@@ -1260,7 +1316,7 @@ class UndeleteSinceTests(unittest.TestCase):
         ], server_now=datetime.now(timezone.utc) - ahead)
         self.assertEqual(self.m.undelete("dir/", since=self.start), 1)
         self.assertEqual(
-            [kw["VersionId"] for kw in client.calls_of("delete_object")],
+            [o["VersionId"] for o in self._removed(client)],
             ["dm-now"])
 
     def test_a_null_marker_is_neither_removed_nor_counted(self):
@@ -1276,7 +1332,7 @@ class UndeleteSinceTests(unittest.TestCase):
         logs = []
         self.assertEqual(
             self.m.undelete("dir/", log_fn=logs.append, since=self.start), 1)
-        self.assertEqual([kw["Key"] for kw in client.calls_of("delete_object")],
+        self.assertEqual([o["Key"] for o in self._removed(client)],
                          ["dir/b.txt"])
         self.assertTrue(any("dir/a.txt" in line and "suspended" in line
                             for line in logs), logs)

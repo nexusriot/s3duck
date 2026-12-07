@@ -15,6 +15,7 @@ import tempfile
 
 import botocore.exceptions
 
+from tests.e2e.test_request_budget import RequestCounter
 from tests.e2e.harness import ServerCase
 
 
@@ -107,6 +108,22 @@ class VersionOperationTests(ServerCase):
                                           Key="ver/undo.txt")
         self.assertEqual(self.model.undelete("ver/undo.txt"), 1)
         self.assertEqual(self.body("ver/undo.txt"), b"v3")
+
+    def test_undoing_a_folder_delete_is_batched_and_complete(self):
+        """A folder of 25 deleted files comes back in one DeleteObjects,
+        keys XML cannot carry included."""
+        keys = [f"ver/undofolder/f{i:03d}" for i in range(24)]
+        keys.append("ver/undofolder/ctrl\x01.txt")
+        for k in keys:
+            self.put(k, b"1")
+        self.model.delete("ver/undofolder/")
+        self.assertEqual(self.keys("ver/undofolder/"), [])
+        counter = RequestCounter(self.model.client)
+        self.assertEqual(self.model.undelete("ver/undofolder/"), 25)
+        self.assertEqual(self.keys("ver/undofolder/"), sorted(keys))
+        ops = counter.snapshot()
+        self.assertEqual(ops.get("DeleteObjects"), 1, ops)
+        self.assertEqual(ops.get("DeleteObject"), 1, ops)   # the XML-unsafe one
 
     def test_versions_are_refused_for_a_folder(self):
         """A prefix has no version history, and asking for one would quietly

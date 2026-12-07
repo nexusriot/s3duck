@@ -528,11 +528,57 @@ class DeleteMixin:
                    "unversioned copy outright. Any older versions are listed "
                    "under Versions.")
 
+        return self._remove_markers(markers, log_fn=log_fn)
+
+    def _remove_markers(self, markers, log_fn=None) -> int:
+        """
+        Delete ``[(key, version_id), ...]`` and return how many went.
+
+        One DeleteObjects per batch rather than a DeleteObject per marker:
+        undoing the delete of a folder of a thousand files was a thousand
+        requests. A key XML cannot carry, or a backend with no multi-object
+        delete, takes the single route; so does a batch the server answers
+        entry by entry, for the entries it refused.
+        """
         restored = 0
-        for marker_key, version_id in markers:
-            self.client.delete_object(
-                Bucket=self.bucket, Key=marker_key, VersionId=version_id)
-            restored += 1
-            if log_fn:
-                log_fn(f"restored {marker_key}")
+
+        def _single(pairs):
+            n = 0
+            for marker_key, version_id in pairs:
+                self.client.delete_object(
+                    Bucket=self.bucket, Key=marker_key, VersionId=version_id)
+                n += 1
+                if log_fn:
+                    log_fn(f"restored {marker_key}")
+            return n
+
+        sendable = [m for m in markers if _xml_safe(m[0])]
+        restored += _single([m for m in markers if not _xml_safe(m[0])])
+        for start in range(0, len(sendable), self.DELETE_BATCH_SIZE):
+            batch = sendable[start:start + self.DELETE_BATCH_SIZE]
+            payload = {"Objects": [{"Key": k, "VersionId": v}
+                                   for k, v in batch], "Quiet": True}
+            try:
+                resp = self.client.delete_objects(
+                    Bucket=self.bucket, Delete=payload)
+            except botocore.exceptions.ClientError as exc:
+                code = exc.response.get("Error", {}).get("Code", "")
+                if code not in self.MULTI_DELETE_UNSUPPORTED_CODES:
+                    raise
+                restored += _single(batch)
+                continue
+            refused = {(e.get("Key"), e.get("VersionId"))
+                       for e in (resp or {}).get("Errors") or []}
+            for marker_key, version_id in batch:
+                if (marker_key, version_id) in refused:
+                    continue
+                restored += 1
+                if log_fn:
+                    log_fn(f"restored {marker_key}")
+            if refused:
+                first = next(e for e in resp["Errors"])
+                raise RuntimeError(
+                    f"{len(refused)} delete marker(s) could not be removed "
+                    f"(first: {first.get('Key')}: {first.get('Code')} "
+                    f"{first.get('Message', '')})")
         return restored
