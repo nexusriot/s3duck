@@ -1004,7 +1004,8 @@ class Worker(QObject):
         the old version back on top, a delete writes a marker -- so the run
         can be rolled back by the same means.
         """
-        restored = deleted = 0
+        restored = 0
+        doomed = []
         for index, (key, action, version_id) in enumerate(self.job):
             if self._cancel_event.is_set():
                 raise TransferCancelled("cancelled")
@@ -1013,11 +1014,24 @@ class Worker(QObject):
                 self.data_model.make_version_current(
                     key, version_id, log_fn=self.progress.emit)
                 restored += 1
+                self.item_done.emit(index)
             elif action == "delete":
+                doomed.append((index, key))
+            else:
+                self.item_done.emit(index)
+        # Rolling a folder back past files added since was one DeleteObject
+        # per file. delete_exact sends the exact keys (folder markers too,
+        # never a prefix walk) in DeleteObjects batches; without a VersionId
+        # each entry writes a delete marker, as mark_deleted's call did.
+        if doomed:
+            for _, key in doomed:
                 self.progress.emit(f"marking {key} deleted")
-                self.data_model.mark_deleted(key)
-                deleted += 1
-            self.item_done.emit(index)
+            self.data_model.delete_exact(
+                [key for _, key in doomed], log_fn=self.progress.emit,
+                cancel_event=self._cancel_event)
+            for index, _ in doomed:
+                self.item_done.emit(index)
+        deleted = len(doomed)
         self.progress.emit(
             f"point-in-time restore: {restored} restored, {deleted} marked "
             "deleted")

@@ -139,13 +139,39 @@ class ModelAndWorkerTests(unittest.TestCase):
         source = types.SimpleNamespace(
             parallel_files=1,
             make_version_current=lambda k, v, **kw: calls.append(("restore", k, v)),
-            mark_deleted=lambda k: calls.append(("delete", k)))
+            delete_exact=lambda keys, **kw: calls.append(("delete", list(keys))))
         worker = Worker(source, [("a", RESTORE, "v1"), ("dir/", DELETE, "")])
         done = []
         worker.item_done.connect(done.append)
         worker.restore_versions()
-        self.assertEqual(calls, [("restore", "a", "v1"), ("delete", "dir/")])
-        self.assertEqual(done, [0, 1])
+        self.assertEqual(calls, [("restore", "a", "v1"), ("delete", ["dir/"])])
+        self.assertEqual(sorted(done), [0, 1])
+
+    def test_marking_many_deleted_is_one_batch_not_a_request_each(self):
+        """REGRESSION: rolling a folder back past 500 files added since was
+        500 DeleteObject calls. The exact keys - a folder marker included,
+        never walked as a prefix - go in one DeleteObjects."""
+        client = _VersionClient()
+        client.delete_objects = lambda **kw: (
+            client.calls.append(("delete_objects", kw)) or {})
+        model = make_model(bucket="b")
+        model._client = client
+        job = [(f"new/f{i}", DELETE, "") for i in range(500)]
+        job.append(("new/", DELETE, ""))
+        job.insert(0, ("old", RESTORE, "v1"))
+        worker = Worker(model, job)
+        done = []
+        worker.item_done.connect(done.append)
+        worker.restore_versions()
+        ops = [name for name, _ in client.calls]
+        self.assertEqual(ops.count("delete_objects"), 1, ops[:5])
+        self.assertNotIn("delete_object", ops)
+        sent = [o["Key"] for o in
+                next(kw for n, kw in client.calls
+                     if n == "delete_objects")["Delete"]["Objects"]]
+        self.assertEqual(len(sent), 501)
+        self.assertIn("new/", sent)
+        self.assertEqual(sorted(done), list(range(len(job))))
 
 
 class _PlanModel:

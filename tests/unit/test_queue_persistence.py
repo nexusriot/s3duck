@@ -818,7 +818,7 @@ class RestoreJobEdgeTests(_QueueWindowCase):
             worker.cancel()
 
         source = types.SimpleNamespace(parallel_files=1, make_version_current=restore,
-                                       mark_deleted=lambda k: calls.append(("d", k)))
+                                       delete_exact=lambda keys, **kw: calls.append(("d", keys)))
         worker = Worker(source, [("a", RESTORE, "1"), ("b", DELETE, "")])
         outcome = []
         worker.finished.connect(outcome.append)
@@ -842,8 +842,8 @@ class RestoreJobEdgeTests(_QueueWindowCase):
                     raise TransferCancelled("cancelled")
                 restored.append(key)
 
-            def mark_deleted(self, key):
-                restored.append(("deleted", key))
+            def delete_exact(self, keys, log_fn=None, cancel_event=None):
+                restored.extend(("deleted", key) for key in keys)
 
         model = _Model()
         with patch.object(type(win.data_model), "clone_for_worker", lambda _s: model):

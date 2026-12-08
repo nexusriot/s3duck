@@ -5,7 +5,9 @@ testable."""
 import atexit
 import contextlib
 import os
+import shutil
 import sys
+import tempfile
 import time
 import unittest
 import uuid
@@ -52,6 +54,24 @@ def _quiet_offscreen_noise(_mode, _context, message):
     print(message, file=sys.stderr)
 
 
+def _isolate_settings():
+    """Point every user-scope QSettings of this process at a fresh directory.
+
+    REGRESSION: the suite used to write ~/.config/s3duck-e2e, so a run that
+    was killed left its last location behind - a bucket the next run had
+    never created. The shared window reopened it on start, failed, and its
+    "Open bucket failed" message box waited for a click that never comes
+    headless: the whole suite hung on its first test. Nothing may carry over
+    from one run to the next, and nothing here may touch the user's own
+    s3duck settings either.
+    """
+    path = tempfile.mkdtemp(prefix="s3duck-e2e-settings-")
+    atexit.register(shutil.rmtree, path, True)
+    for fmt in (QSettings.Format.NativeFormat, QSettings.Format.IniFormat):
+        QSettings.setPath(fmt, QSettings.Scope.UserScope, path)
+    return path
+
+
 def _ensure_qapp():
     """The shared QApplication, created once, offscreen.
 
@@ -62,6 +82,7 @@ def _ensure_qapp():
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     app = QApplication.instance()
     if app is None:
+        _isolate_settings()
         qInstallMessageHandler(_quiet_offscreen_noise)
         app = QApplication([])
         # QSettings needs these before it will write anywhere sensible.
@@ -130,6 +151,35 @@ class GuiServerCase(unittest.TestCase):
         # unexpected modal is a named failure instead; the context managers
         # below allow the specific ones a test means to answer.
         self._allow_modal(None)
+        self._refuse_message_boxes()
+
+    def _refuse_message_boxes(self):
+        """A message box the test did not ask for fails the test, after it.
+
+        The static QMessageBox helpers do not go through QDialog.exec, so the
+        guard above misses them, and headless they block forever. Raising
+        here would happen inside a Qt slot, where PyQt aborts the process; so
+        the box is answered with Cancel and the test fails once it is over.
+        recording_messages() and confirming() patch over this, as before.
+        """
+        unexpected = []
+
+        def make(kind):
+            def handler(_parent, title, text, *a, **kw):
+                unexpected.append((kind, title, text))
+                return QMessageBox.StandardButton.Cancel
+            return handler
+
+        for kind in ("critical", "warning", "information", "question"):
+            patcher = patch.object(QMessageBox, kind, side_effect=make(kind))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        def check():
+            if unexpected:
+                self.fail(f"unexpected message box(es), nobody headless "
+                          f"could have answered them: {unexpected}")
+        self.addCleanup(check)
 
     def _allow_modal(self, allowed):
         """Refuse QDialog.exec, except for the type in ``allowed``."""

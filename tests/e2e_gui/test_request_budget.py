@@ -7,13 +7,16 @@ way the queue runs it on its own thread.
 """
 
 import collections
+from datetime import datetime, timezone
 import io
 import os
 import tempfile
+import time
 
 from PyQt6.QtWidgets import QApplication
 
 import s3duck_cli
+from core.point_in_time import DELETE, plan_point_in_time, restore_job
 from tests.e2e.harness import ServerCase, make_model, requires_server
 from tests.e2e.test_request_budget import RequestCounter
 from workers.transfer import Worker
@@ -75,6 +78,45 @@ class WorkerRequestBudgetTests(ServerCase):
         self.run_worker("move", [("m/", "m2/", True, None, None)])
         self.assertEqual(self.keys("m/"), [])
         self.assertEqual(len(self.keys("m2/")), 2)
+
+
+@requires_server
+class PointInTimeRequestBudgetTests(ServerCase):
+    """REGRESSION: rolling a folder back past files added since sent one
+    DeleteObject per file; now the delete markers go in one DeleteObjects."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._app = QApplication.instance() or QApplication([])
+        cls.model.client.put_bucket_versioning(
+            Bucket=cls.bucket, VersioningConfiguration={"Status": "Enabled"})
+        cls.counter = RequestCounter(cls.model.client)
+
+    def test_files_added_since_are_marked_deleted_in_one_request(self):
+        self.put("pit/keep.txt", b"old")
+        time.sleep(1.1)
+        moment = datetime.now(timezone.utc)
+        time.sleep(1.1)
+        added = [self.put(f"pit/new{i}.txt", b"n") for i in range(25)]
+        versions = self.model.list_prefix_versions("pit/")
+        job = restore_job(plan_point_in_time(versions, moment))
+        self.assertEqual(sorted(k for k, a, _ in job if a == DELETE),
+                         sorted(added))
+        worker = Worker(self.model, job)
+        errors = []
+        worker.error.connect(errors.append)
+        self.counter.reset()
+        worker.restore_versions()
+        self.assertEqual(errors, [])
+        ops = self.counter.snapshot()
+        self.assertEqual(ops.get("DeleteObjects"), 1, ops)
+        self.assertNotIn("DeleteObject", ops)
+        self.assertEqual(self.keys("pit/"), ["pit/keep.txt"])
+        # markers, not removals: every added file is still in the history
+        markers = self.model.client.list_object_versions(
+            Bucket=self.bucket, Prefix="pit/new").get("DeleteMarkers", [])
+        self.assertEqual(len(markers), 25)
 
 
 @requires_server

@@ -24,11 +24,13 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 
 import botocore.client
 from PyQt6.QtCore import QCoreApplication
 
 import s3duck_cli
+from core.point_in_time import plan_point_in_time, restore_job
 from tests.e2e.harness import make_model, purge_bucket, unique_bucket
 from workers.transfer import Worker
 
@@ -426,6 +428,33 @@ def undelete_folder(b):
             n = model.undelete("gone/")
         assert n == 300, n
         return "undo delete of folder of 300 (versioned)", m, f"{n} restored"
+    finally:
+        purge_bucket(b.setup_client, name)
+
+
+@scenario
+def point_in_time_rollback(b):
+    """Roll a folder back past 300 files added since: 300 delete markers."""
+    name = unique_bucket("benchp")
+    b.setup_client.create_bucket(Bucket=name)
+    try:
+        b.setup_client.put_bucket_versioning(
+            Bucket=name, VersioningConfiguration={"Status": "Enabled"})
+        b.setup_client.put_object(Bucket=name, Key="pit/keep", Body=b"k")
+        time.sleep(1.1)
+        moment = datetime.now(timezone.utc)
+        time.sleep(1.1)
+        with ThreadPoolExecutor(16) as pool:
+            list(pool.map(lambda i: b.setup_client.put_object(
+                Bucket=name, Key=f"pit/new{i:04d}", Body=b"n"), range(300)))
+        model = make_model(bucket=name)
+        model.enter_bucket(name)
+        job = restore_job(plan_point_in_time(
+            model.list_prefix_versions("pit/"), moment))
+        assert len(job) == 300, len(job)
+        with Measure() as m:
+            _worker(model, "restore_versions", job)
+        return "point-in-time rollback, 300 added since", m, ""
     finally:
         purge_bucket(b.setup_client, name)
 
