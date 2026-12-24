@@ -352,6 +352,71 @@ class LauncherFilteredLocationTests(unittest.TestCase):
         self.assertEqual(started, ["prod-eu"])
 
 
+class LauncherHandsTheLocationToTheWindowTests(unittest.TestCase):
+    """REGRESSION (wrong bucket): the launcher built the window and only
+    then asked it to open the requested location, racing the window's own
+    reopen of the profile's last one -- and losing."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._app = _ensure_qapp()
+
+    def _start(self, location):
+        built = []
+
+        class _Window:
+            _parse_s3_location = s3duck.MainWindow._parse_s3_location
+
+            def __init__(self, **kw):
+                built.append(kw)
+                self.open_location = unittest.mock.Mock()
+
+            def show(self):
+                pass
+
+        class _Model:
+            def __init__(self, *a, **kw):
+                pass
+
+            def check_tls_settings(self):
+                return ""
+
+            def list_buckets(self):
+                return []
+
+        win = s3duck.Profiles()
+        win.settings = QSettings("s3duck-tests-start2", "s3duck-tests-start2")
+        win.settings.clear()
+        self.addCleanup(win.settings.clear)
+        self.addCleanup(win.close)
+        win.items = [SettingsItem("prod", "https://s3.amazonaws.com",
+                                  "us-east-1", "", b"", b"", "false", "false",
+                                  b"", "false")]
+        win.populate_list()
+        win.listWidget.setCurrentRow(0)
+        with patch.object(s3duck, "MainWindow", _Window), \
+                patch.object(s3duck, "DataModel", _Model), \
+                patch.object(s3duck, "run_with_progress",
+                             lambda _p, _t, fn, *a, **kw: (fn(None), None)), \
+                patch.object(s3duck.Profiles, "_secrets_or_warn",
+                             lambda _s, _i: ("AK", "SK", "")):
+            if location:
+                win.open_location_request(location)
+            else:
+                win.onStart()
+        (kwargs,) = built
+        return win, kwargs
+
+    def test_the_location_goes_to_the_constructor(self):
+        win, kwargs = self._start("s3://backups/db/")
+        self.assertEqual(kwargs["start_location"], ("backups", "db/"))
+        win.main_window.open_location.assert_not_called()
+        self.assertEqual(win.pending_location, "")
+
+    def test_a_plain_start_names_no_location(self):
+        _win, kwargs = self._start("")
+        self.assertIsNone(kwargs["start_location"])
+
 
 if __name__ == "__main__":
     unittest.main()

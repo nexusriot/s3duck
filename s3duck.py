@@ -1128,18 +1128,24 @@ class Profiles(QDialog):
             with SettingsStore(self.settings).group():
                 self.settings.setValue("last_profile", item.name)
             self.main_profile = profile
-            self.main_window = MainWindow(current_dir=self.current_dir,
-                                          qsettings=self.settings,
-                                          profile=profile)
-            self.main_window.show()
-            self.hide()
+            # The requested location goes to the constructor, which opens
+            # it INSTEAD of the profile's last one. open_location() after
+            # the fact found that reopen in flight and was refused, so
+            # "s3duck s3://backups/db/" came up in whatever bucket the
+            # profile had last been left in.
+            start_location = None
             pending = getattr(self, "pending_location", "")
             if pending:
                 self.pending_location = ""
-                bucket, prefix = self.main_window._parse_s3_location(
-                    pending, "")
+                bucket, prefix = MainWindow._parse_s3_location(pending, "")
                 if bucket:
-                    self.main_window.open_location(bucket, prefix)
+                    start_location = (bucket, prefix)
+            self.main_window = MainWindow(current_dir=self.current_dir,
+                                          qsettings=self.settings,
+                                          profile=profile,
+                                          start_location=start_location)
+            self.main_window.show()
+            self.hide()
         else:
             msgBox = QMessageBox()
             msgBox.setWindowTitle("Profile check")

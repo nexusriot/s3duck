@@ -728,6 +728,43 @@ class AccessControlEdgeTests(unittest.TestCase):
         self.assertIn("-F file=@/path/to/file ", curl)
 
 
+class LoggingReadFailureTests(unittest.TestCase):
+    """REGRESSION (TargetGrants deleted): put_bucket_logging reads the
+    current document to keep the fields its dialog does not edit, and a
+    read that FAILED was swallowed -- the write went ahead from nothing and
+    removed exactly those fields."""
+
+    def test_fields_the_dialog_does_not_edit_are_kept(self):
+        grants = [{"Grantee": {"Type": "CanonicalUser", "ID": OWNER_ID},
+                   "Permission": "READ"}]
+        key_format = {"PartitionedPrefix": {
+            "PartitionDateSource": "EventTime"}}
+        model = _model(_Recorder({"get_bucket_logging": {"LoggingEnabled": {
+            "TargetBucket": "logs", "TargetPrefix": "p/",
+            "TargetGrants": grants, "TargetObjectKeyFormat": key_format}}}))
+        model.put_bucket_logging("logs", "x/")
+        self.assertEqual(
+            model._client.calls[-1][1]["BucketLoggingStatus"],
+            {"LoggingEnabled": {"TargetBucket": "logs", "TargetPrefix": "x/",
+                                "TargetGrants": grants,
+                                "TargetObjectKeyFormat": key_format}})
+
+    def test_a_failed_read_writes_nothing(self):
+        for code in ("AccessDenied", "SlowDown"):
+            with self.subTest(code=code):
+                model = _model(_Recorder(
+                    errors={"get_bucket_logging": _client_error(code)}))
+                with self.assertRaises(botocore.exceptions.ClientError):
+                    model.put_bucket_logging("logs", "x/")
+                self.assertNotIn("put_bucket_logging",
+                                 [name for name, _kw in model._client.calls])
+
+    def test_turning_logging_off_needs_no_read(self):
+        model = _model(_Recorder(
+            errors={"get_bucket_logging": _client_error("AccessDenied")}))
+        model.put_bucket_logging("")
+        self.assertEqual(model._client.calls[-1][0], "put_bucket_logging")
+
 
 if __name__ == "__main__":
     unittest.main()

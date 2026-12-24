@@ -388,7 +388,20 @@ class UploadMixin:
         # the SDK was not already sending.
         extra.setdefault("ChecksumAlgorithm", self.DEFAULT_PART_CHECKSUM)
 
-        options = self._upload_options_fingerprint(extra)
+        # The SSE-C key never appears in *extra* -- a client hook adds it to
+        # the request -- so setting, changing or clearing it left the
+        # fingerprint as it was, and the retry resumed an upload whose parts
+        # the service refuses under the new key, every time. Only a digest
+        # of the key goes in, and only when there is one, so records written
+        # without SSE-C still match.
+        fingerprinted = dict(extra)
+        sse_c_key = getattr(self, "sse_c_key", b"") or b""
+        if sse_c_key:
+            if isinstance(sse_c_key, str):
+                sse_c_key = sse_c_key.encode()
+            fingerprinted["__sse_c_key_sha256"] = hashlib.sha256(
+                bytes(sse_c_key)).hexdigest()
+        options = self._upload_options_fingerprint(fingerprinted)
         upload_id = self._read_upload_state(
             state_path, key, size, mtime, chunk, options=options)
         done = {}

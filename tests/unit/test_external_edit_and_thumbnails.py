@@ -684,6 +684,59 @@ class ThumbnailEdgeTests(unittest.TestCase):
         self.assertEqual(got, [None])
 
 
+class ConflictLeftAloneIsStillUnsentTests(ExternalEditTests):
+    """REGRESSION (edit destroyed without a word): answering "Not now" to a
+    conflict marked the refused bytes as *seen* -- the word for "on the
+    server" -- so closing the window found nothing unsent, asked nothing,
+    and removed the temp workspace holding the only copy of the edit."""
+
+    def _left_alone(self):
+        win = self._conflict("Not now")
+        (path,) = win.external_edits()
+        return win, path
+
+    def test_the_same_bytes_are_not_asked_about_again(self):
+        win, path = self._left_alone()
+        win._on_edit_file_changed(path)
+        win.flush_external_edits()
+        self._settle(win)
+        self.assertEqual(len(self.model.puts), 1)
+
+    def test_closing_still_offers_the_upload(self):
+        win, _path = self._left_alone()
+        with patch.object(external_edit.QMessageBox, "question",
+                          return_value=QMessageBox.StandardButton.No) as asked:
+            win.stop_external_edits()
+        asked.assert_called_once()
+        self.assertIn("not uploaded", asked.call_args.args[2])
+
+    def test_a_refused_upload_on_close_keeps_a_copy(self):
+        win, _path = self._left_alone()
+        rescue = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, rescue, ignore_errors=True)
+        with patch.object(external_edit.QMessageBox, "question",
+                          return_value=QMessageBox.StandardButton.Yes), \
+                patch.object(external_edit.QMessageBox, "warning") as warned, \
+                patch.object(external_edit, "run_with_progress", _inline), \
+                patch.object(type(win), "_unsaved_edits_dir",
+                             lambda _self: rescue):
+            win.stop_external_edits()
+        # Still pinned to the ETag it was opened at, so still refused...
+        self.assertEqual(self.model.puts[-1], ("doc.txt", b"mine", "e1"))
+        self.assertNotEqual(self.model.body, b"mine")
+        # ...and the bytes survive the window.
+        (kept,) = os.listdir(rescue)
+        with open(os.path.join(rescue, kept), "rb") as handle:
+            self.assertEqual(handle.read(), b"mine")
+        self.assertIn(rescue, warned.call_args.args[2])
+
+    def test_a_later_save_asks_again(self):
+        win, path = self._left_alone()
+        with patch.object(type(win), "_resolve_edit_conflict") as resolve:
+            self._save(win, path, b"mine, again")
+        self.assertEqual(self.model.puts[-1][1], b"mine, again")
+        self.assertTrue(resolve.called)
+
 
 if __name__ == "__main__":
     unittest.main()

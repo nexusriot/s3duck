@@ -1242,3 +1242,55 @@ class LandingPathPlanTests(unittest.TestCase):
                                delete_extra=True)
         self.assertEqual(sorted(a["action"] for a in plan),
                          ["delete_remote", "upload"])
+
+
+class ExcludeNamesWithQuotesAndDoubleStarTests(unittest.TestCase):
+    """REGRESSION (excluded folder deleted): an apostrophe inside a bare
+    pattern ended the token, so "John's/" became "John" and "s/" -- the
+    folder was no longer excluded and, with delete on, was removed as an
+    extra. "**/name/" likewise matched every nested folder and missed the
+    one at the root."""
+
+    def test_an_apostrophe_is_part_of_the_name(self):
+        self.assertEqual(split_exclude_text("John's/"), ["John's/"])
+        self.assertEqual(split_exclude_text("don't-touch/, *.tmp"),
+                         ["don't-touch/", "*.tmp"])
+        self.assertEqual(split_exclude_text('say"what.txt'),
+                         ['say"what.txt'])
+        match = build_exclude_matcher("John's/")
+        self.assertTrue(match("John's/keep.txt"))
+        self.assertFalse(match("John/keep.txt"))
+        self.assertFalse(match("s/keep.txt"))
+
+    def test_quoting_still_works_at_the_start_of_a_pattern(self):
+        self.assertEqual(
+            split_exclude_text("""*.tmp, 'a b/' "My Documents/" it's"""),
+            ["*.tmp", "a b/", "My Documents/", "it's"])
+
+    def test_the_excluded_folder_is_not_deleted_as_an_extra(self):
+        plan = build_sync_plan(
+            {}, {"John's/keep.txt": (1, 1)}, direction="upload",
+            delete_extra=True, exclude="John's/")
+        self.assertEqual([row for row in plan if "delete" in row[0]], [])
+
+    def test_double_star_matches_at_the_root_too(self):
+        match = build_exclude_matcher(["**/node_modules/", "**/*.bak"])
+        for path in ("node_modules/x.js", "a/node_modules/x.js",
+                     "a/b/node_modules/c/x.js", "x.bak", "a/b/x.bak"):
+            self.assertTrue(match(path), path)
+        for path in ("src/x.js", "node_modules.txt", "x.bak.txt"):
+            self.assertFalse(match(path), path)
+
+    def test_double_star_before_a_path_matches_at_any_depth(self):
+        match = build_exclude_matcher(["**/build/out/"])
+        self.assertTrue(match("build/out/a.o"))
+        self.assertTrue(match("pkg/build/out/a.o"))
+        self.assertFalse(match("pkg/build/src/a.c"))
+        self.assertFalse(match("rebuild/out/a.o"))
+
+    def test_double_star_root_folder_survives_delete_extras(self):
+        plan = build_sync_plan(
+            {}, {"node_modules/x.js": (1, 1), "a/node_modules/y.js": (1, 1)},
+            direction="upload", delete_extra=True,
+            exclude="**/node_modules/")
+        self.assertEqual([row for row in plan if "delete" in row[0]], [])

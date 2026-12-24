@@ -138,3 +138,47 @@ class AliasProfileMoveTests(unittest.TestCase):
                                      make_model(bucket="other"), job)
         self.assertEqual(errors, [])
         self.assertEqual(calls, [("copy", "data/"), ("delete", "data/copied.txt")])
+
+
+class SlashKeyWithABodyTests(unittest.TestCase):
+    """REGRESSION (data loss on a cross-profile move): S3 allows an object
+    whose key ends in "/" to have a body. The folder copy recreated every
+    such key as an empty placeholder and still put it in the manifest, so
+    the move then deleted the only copy of its bytes."""
+
+    def _copy(self, listing):
+        model = make_model(bucket="bucket")
+        model.get_keys = Mock(return_value=listing)
+        model.copy_to_model = Mock()
+        target = types.SimpleNamespace(_guard_write=Mock(), create_folder=Mock())
+        manifest = model.copy_prefix_to_model("source/", target, "target/")
+        return model, target, manifest
+
+    def test_a_slash_key_with_bytes_is_copied_not_recreated_empty(self):
+        model, target, manifest = self._copy(
+            [("source/", 0), ("source/data/", 2048), ("source/a.txt", 3)])
+        target.create_folder.assert_called_once_with("target/", log_fn=None)
+        copied = [(c.args[0], c.args[2])
+                  for c in model.copy_to_model.call_args_list]
+        self.assertEqual(copied, [("source/data/", "target/data/"),
+                                  ("source/a.txt", "target/a.txt")])
+        self.assertEqual(manifest,
+                         ["source/", "source/data/", "source/a.txt"])
+
+    def test_an_empty_marker_is_still_a_placeholder(self):
+        for size in (0, None):
+            with self.subTest(size=size):
+                model, target, manifest = self._copy([("source/sub/", size)])
+                target.create_folder.assert_called_once_with(
+                    "target/sub/", log_fn=None)
+                model.copy_to_model.assert_not_called()
+                self.assertEqual(manifest, ["source/sub/"])
+
+    def test_a_failed_copy_of_it_leaves_it_out_of_the_manifest(self):
+        model = make_model(bucket="bucket")
+        model.get_keys = Mock(return_value=[("source/data/", 9)])
+        model.copy_to_model = Mock(side_effect=RuntimeError("refused"))
+        target = types.SimpleNamespace(_guard_write=Mock(), create_folder=Mock())
+        with self.assertRaises(RuntimeError):
+            model.copy_prefix_to_model("source/", target, "target/")
+        target.create_folder.assert_not_called()

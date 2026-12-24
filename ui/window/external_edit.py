@@ -139,7 +139,10 @@ class ExternalEditMixin:
             if state["busy"]:
                 continue
             now = _stat(path)
-            if now is None or now == state["seen"]:
+            # "refused": the bytes a conflict prompt was answered "Not now"
+            # for. They are not on the server, so they are not "seen" --
+            # they are only not asked about again until the file changes.
+            if now is None or now in (state["seen"], state.get("refused")):
                 self._edit_pending.discard(path)
                 continue
             self._edit_pending.discard(path)
@@ -248,7 +251,10 @@ class ExternalEditMixin:
             self._upload_edit(path, state, now, if_match="", key=target)
         else:
             # These bytes were refused once; only a further save asks again.
-            state["seen"] = now
+            # Recorded apart from "seen", which means "on the server": marked
+            # seen, the file no longer counted as unsent, and closing the
+            # window removed the only copy of the edit without a word.
+            state["refused"] = now
             self.log(f"external edit of {key} kept local only")
         if path in self._edit_pending:
             # A save made while the prompt was open was held back by "busy".

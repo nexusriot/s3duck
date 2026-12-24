@@ -363,13 +363,18 @@ class ObjectAdminMixin:
                 if log_fn:
                     log_fn(f"Version of '{key}' is over the single-copy "
                            f"limit; restoring it in parts")
+                # The version is named outright: its parts and its tags are
+                # read from it, not from whatever is current. Left to the
+                # HEAD, a version with no tags took the current version's,
+                # and the "null" version was read as the current one.
                 create = self._copy_create_args(key, head=head)
                 tagging = self._source_tagging(
                     self.bucket, key, log_fn=log_fn, version_id=version_id)
                 if tagging:
                     create["Tagging"] = tagging
                 self._copy_multipart(key, key, size=size, create_args=create,
-                                     source_head=head, log_fn=log_fn)
+                                     source_head=head, log_fn=log_fn,
+                                     source_version_id=version_id)
 
         try:
             _do()

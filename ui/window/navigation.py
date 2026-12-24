@@ -842,9 +842,10 @@ class NavigationMixin:
                 serialize_location(self.data_model.bucket,
                                    self.data_model.current_folder))
 
-    def restore_last_location(self) -> str:
+    def restore_last_location(self, location=None) -> str:
         """
-        Reopen the stored location, if there is one.
+        Reopen the stored location, if there is one. *location*, a
+        ``(bucket, prefix)`` with a bucket, is opened instead of it.
 
         Returns the bucket it is opening, or "" when it stays on the bucket
         list. Entering a bucket makes S3 calls, so this goes through the same
@@ -854,6 +855,8 @@ class NavigationMixin:
         with self.store.group():
             stored = self.settings.value(self._last_location_key(), "") or ""
         bucket, prefix = parse_location(stored)
+        if location and location[0]:
+            bucket, prefix = location[0], location[1] or ""
         if not bucket:
             return ""
         self.log(f"reopening {serialize_location(bucket, prefix)}")

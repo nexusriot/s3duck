@@ -5,6 +5,7 @@ import contextlib
 import inspect
 import io
 import main_window
+from core.profile import ProfileSettings
 import os
 import s3duck
 import shutil
@@ -4666,3 +4667,58 @@ class ProblemReportTests(unittest.TestCase):
         self.assertIn("written to both", win.log_file.tail())
         # and it says which profile the line came from
         self.assertIn("[prod]", win.log_file.tail())
+
+
+class StartLocationTests(unittest.TestCase):
+    """REGRESSION (wrong bucket): a location given on the command line was
+    opened AFTER the window was built -- by which time the window was
+    already reopening the profile's last location, so the request was
+    refused as "Opening bucket, please wait" and the window came up in a
+    bucket the user had not asked for."""
+
+    ROOT = PROJECT_ROOT
+
+    @classmethod
+    def setUpClass(cls):
+        cls._app = _ensure_qapp()
+
+    def _settings(self, last="logs/2026/"):
+        settings = QSettings("s3duck-tests-start", "s3duck-tests-start")
+        settings.clear()
+        self.addCleanup(settings.clear)
+        if last:
+            settings.beginGroup("common")
+            settings.setValue("last_location/prod", last)
+            settings.endGroup()
+        return settings
+
+    def _open(self, settings, start_location):
+        entered = []
+        with patch.object(main_window, "DataModel", _StubModel), \
+                patch.object(main_window.MainWindow, "enter_bucket_async",
+                             lambda _s, name, target_prefix=None:
+                             entered.append((name, target_prefix))):
+            win = main_window.MainWindow(
+                current_dir=self.ROOT, qsettings=settings,
+                profile=ProfileSettings(
+                    profile_name="prod", url="https://s3.amazonaws.com",
+                    region="us-east-1", bucket="", access_key="AK",
+                    secret_key="SK"),
+                start_location=start_location)
+        self.addCleanup(win.close)
+        return win, entered
+
+    def test_the_requested_location_replaces_the_stored_one(self):
+        win, entered = self._open(self._settings(), ("backups", "db/"))
+        self.assertEqual(entered, [("backups", "db/")])
+        self.assertEqual(win._tab_restore_target, ("backups", "db/"))
+
+    def test_it_opens_with_no_stored_location_too(self):
+        _win, entered = self._open(self._settings(last=""), ("backups", ""))
+        self.assertEqual(entered, [("backups", "")])
+
+    def test_without_one_the_stored_location_is_reopened(self):
+        for start in (None, ("", "")):
+            with self.subTest(start=start):
+                _win, entered = self._open(self._settings(), start)
+                self.assertEqual(entered, [("logs", "2026/")])

@@ -166,7 +166,8 @@ class MainWindow(
     PointInTimeMixin,
     QMainWindow,
 ):
-    def __init__(self, *args, current_dir, qsettings, profile, **kwargs):
+    def __init__(self, *args, current_dir, qsettings, profile,
+                 start_location=None, **kwargs):
         """
         ``profile`` is a ProfileSettings; ``qsettings`` is the app's QSettings.
 
@@ -364,7 +365,11 @@ class MainWindow(
         self.navigate(show_loading=True)
         # After the first listing, so a failed reopen leaves a usable window
         # showing the bucket list rather than nothing at all.
-        self.restore_last_location()
+        # A location the user asked for outright (an s3:// argument or link)
+        # takes the place of the stored one. Opened afterwards instead, it
+        # met the reopen still in flight, was refused as "Opening bucket --
+        # please wait" and the window came up somewhere else.
+        self.restore_last_location(start_location)
         if self.store.get_bool("thumbnail_view", False):
             self.set_thumbnail_view(True)
         # Offered, never started: the user may have closed the window to

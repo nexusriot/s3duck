@@ -140,3 +140,49 @@ class VersionOperationTests(ServerCase):
                              "Suspended")
         finally:
             self.model.set_bucket_versioning("Enabled")
+
+    # Restoring a version too large for one CopyObject. A real 5 GiB
+    # version is not worth a test run, so -- as in test_capabilities --
+    # the part-by-part route is driven directly. What
+    # needs a server is whether UploadPartCopy honours the VersionId it is
+    # given, and whose tags the rebuilt object ends up with.
+
+    def _restore_in_parts(self, key, version_id):
+        head = self.model.client.head_object(
+            Bucket=self.bucket, Key=key, VersionId=version_id)
+        self.model._copy_multipart(
+            key, key, size=head["ContentLength"],
+            create_args=self.model._copy_create_args(key, head=head),
+            source_head=head, source_version_id=version_id)
+
+    def _tags(self, key):
+        tag_set = self.model.client.get_object_tagging(
+            Bucket=self.bucket, Key=key)["TagSet"]
+        return {tag["Key"]: tag["Value"] for tag in tag_set}
+
+    def test_a_version_restored_in_parts_is_that_version(self):
+        """REGRESSION: with no tags of its own, the restored version was
+        stamped with the current version's."""
+        key = "ver/big-untagged.bin"
+        old = os.urandom(11 * 1024 * 1024)
+        self.model.client.put_object(Bucket=self.bucket, Key=key, Body=old)
+        old_id = self.model.list_object_versions(key)[0]["version_id"]
+        self.model.client.put_object(
+            Bucket=self.bucket, Key=key, Body=b"current",
+            Tagging="current=yes")
+        self._restore_in_parts(key, old_id)
+        self.assertEqual(self.body(key), old)
+        self.assertEqual(self._tags(key), {})
+
+    def test_a_version_restored_in_parts_keeps_its_own_tags(self):
+        key = "ver/big-tagged.bin"
+        old = os.urandom(11 * 1024 * 1024)
+        self.model.client.put_object(
+            Bucket=self.bucket, Key=key, Body=old, Tagging="from=old")
+        old_id = self.model.list_object_versions(key)[0]["version_id"]
+        self.model.client.put_object(
+            Bucket=self.bucket, Key=key, Body=b"current",
+            Tagging="current=yes")
+        self._restore_in_parts(key, old_id)
+        self.assertEqual(self.body(key), old)
+        self.assertEqual(self._tags(key), {"from": "old"})

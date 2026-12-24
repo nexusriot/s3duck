@@ -4391,3 +4391,150 @@ class UploadSourceMutationTests(unittest.TestCase):
                     model._upload_resumable(path, "key", 8)
                 self.assertNotIn("key", client.completed)
                 self.assertFalse(os.path.exists(model._upload_state_path("key", path)))
+
+
+class MultipartCopyOfANamedVersionTests(unittest.TestCase):
+    """REGRESSION (wrong tags, wrong version): restoring a version over
+    5 GiB rebuilds it in parts. A version with no tags of its own was given
+    the CURRENT version's, because the fallback tag read named no version;
+    and the "null" version -- an object from before versioning was switched
+    on -- was read as whatever is current, since a "null" id is dropped
+    from an ordinary copy."""
+
+    def _copy(self, client, **kw):
+        model = make_model(bucket="source")
+        model._client = client
+        model.copy_part_size = lambda *a: 5
+        model._copy_multipart("key", "key", size=11, **kw)
+        return client
+
+    def test_the_named_version_is_what_every_part_reads(self):
+        for version in ("v1", "null"):
+            with self.subTest(version=version):
+                client = self._copy(
+                    _TaggedCopyPartClient(source_size=11, head={
+                        "ETag": '"snapshot"', "VersionId": version}),
+                    source_version_id=version,
+                    source_head={"ETag": '"snapshot"', "VersionId": version,
+                                 "ContentLength": 11})
+                calls = client.calls_of("upload_part_copy")
+                self.assertEqual(len(calls), 3)
+                for call in calls:
+                    self.assertEqual(call["CopySource"],
+                                     {"Bucket": "source", "Key": "key",
+                                      "VersionId": version})
+                    self.assertEqual(call["CopySourceIfMatch"], '"snapshot"')
+
+    def test_tags_are_read_from_the_named_version(self):
+        client = self._copy(
+            _TaggedCopyPartClient(source_size=11, tags={"from": "v1"}),
+            source_version_id="v1")
+        (read,) = client.calls_of("get_object_tagging")
+        self.assertEqual(read.get("VersionId"), "v1")
+        self.assertEqual(client.created[0][2].get("Tagging"), "from=v1")
+
+    def test_an_unasked_head_is_of_the_named_version(self):
+        client = self._copy(_TaggedCopyPartClient(source_size=11),
+                            source_version_id="v1")
+        (head,) = client.calls_of("head_object")
+        self.assertEqual(head.get("VersionId"), "v1")
+
+    def test_an_ordinary_copy_still_names_no_version_for_its_tags(self):
+        client = self._copy(_TaggedCopyPartClient(
+            source_size=11, head={"VersionId": "null"}))
+        (read,) = client.calls_of("get_object_tagging")
+        self.assertNotIn("VersionId", read)
+        for call in client.calls_of("upload_part_copy"):
+            self.assertNotIn("VersionId", call["CopySource"])
+
+    def test_restoring_an_untagged_version_does_not_take_current_tags(self):
+        """The whole route, from make_version_current down."""
+        class _Versioned(_TaggedCopyPartClient):
+            def get_object_tagging(self, **kw):
+                self.calls.append(("get_object_tagging", kw))
+                if kw.get("VersionId") == "old":
+                    return {"TagSet": []}
+                return {"TagSet": [{"Key": "current", "Value": "yes"}]}
+
+        model = make_model(bucket="source")
+        size = model.MAX_SINGLE_COPY_BYTES + 1
+        code = sorted(model.COPY_TOO_LARGE_CODES)[0]
+        client = _Versioned(
+            source_size=size, head={"VersionId": "old"},
+            copy_error=botocore.exceptions.ClientError(
+                {"Error": {"Code": code, "Message": "too large"}},
+                "CopyObject"))
+        model._client = client
+        model.make_version_current("key", "old")
+        self.assertTrue(client.calls_of("get_object_tagging"))
+        for read in client.calls_of("get_object_tagging"):
+            self.assertEqual(read.get("VersionId"), "old", read)
+        self.assertNotIn("Tagging", client.created[0][2])
+        for call in client.calls_of("upload_part_copy"):
+            self.assertEqual(call["CopySource"].get("VersionId"), "old")
+
+    def test_restoring_the_null_version_reads_the_null_version(self):
+        model = make_model(bucket="source")
+        size = model.MAX_SINGLE_COPY_BYTES + 1
+        code = sorted(model.COPY_TOO_LARGE_CODES)[0]
+        client = _TaggedCopyPartClient(
+            source_size=size, head={"VersionId": "null"},
+            copy_error=botocore.exceptions.ClientError(
+                {"Error": {"Code": code, "Message": "too large"}},
+                "CopyObject"))
+        model._client = client
+        model.make_version_current("key", "null")
+        calls = client.calls_of("upload_part_copy")
+        self.assertTrue(calls)
+        for call in calls:
+            self.assertEqual(call["CopySource"].get("VersionId"), "null")
+
+
+class ResumeNoticesTheSseCKeyTests(ResumeKeepsToTheUploadsOwnOptionsTests):
+    """REGRESSION (upload that can never finish): the SSE-C key is added to
+    requests by a client hook and is in none of the upload's arguments, so
+    setting, changing or clearing it left the resume fingerprint unchanged.
+    The retry resumed the old upload and every part was refused under the
+    new key -- on every retry, the record being kept."""
+
+    KEY_A = b"a" * 32
+    KEY_B = b"b" * 32
+
+    def _retry_with(self, before, after):
+        client = _MultipartClient(fail_on_part=2)
+        model = self._model(client)
+        model.sse_c_key = before
+        with self.assertRaises(Exception):
+            model.upload_file(self.path, "big.bin")
+        self.assertEqual(client.created, 1)
+        model.sse_c_key = after
+        model.upload_file(self.path, "big.bin")
+        return client, model
+
+    def test_a_key_set_changed_or_cleared_starts_a_new_upload(self):
+        for before, after in ((b"", self.KEY_A), (self.KEY_A, self.KEY_B),
+                              (self.KEY_A, b"")):
+            with self.subTest(before=before, after=after):
+                shutil.rmtree(os.path.join(self.dir, "state"),
+                              ignore_errors=True)
+                client, _model = self._retry_with(before, after)
+                self.assertEqual(client.created, 2)
+                self.assertEqual(client.aborted, ["upload-1"])
+                self.assertEqual(client.completed["big.bin"], self.payload)
+
+    def test_the_same_key_still_resumes(self):
+        client, _model = self._retry_with(self.KEY_A, self.KEY_A)
+        self.assertEqual(client.created, 1)
+        self.assertEqual(client.aborted, [])
+
+    def test_the_key_is_not_in_the_record(self):
+        client = _MultipartClient(fail_on_part=2)
+        model = self._model(client)
+        model.sse_c_key = self.KEY_A
+        with self.assertRaises(Exception):
+            model.upload_file(self.path, "big.bin")
+        (name,) = os.listdir(model.upload_state_dir)
+        with open(os.path.join(model.upload_state_dir, name), "rb") as handle:
+            raw = handle.read()
+        self.assertNotIn(self.KEY_A, raw)
+        self.assertNotIn(base64.b64encode(self.KEY_A), raw)

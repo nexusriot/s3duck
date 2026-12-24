@@ -135,3 +135,27 @@ class CrossProfileCopyTests(ServerCase):
         with self.assertRaises(botocore.exceptions.ClientError):
             self.model.copy_to_model("xp/not-there.txt", self.dest, "ghost.txt")
         self.assertNotIn("ghost.txt", self.dest_keys())
+
+    def test_a_slash_key_with_a_body_is_not_copied_as_an_empty_folder(self):
+        """REGRESSION (data loss on a move): a key ending in "/" may hold
+        bytes. The folder copy recreated it as an empty placeholder and
+        still listed it as copied, so a move went on to delete the source.
+
+        Not every backend stores such an object as given -- some keep only
+        an empty directory marker -- and on those there is nothing to lose,
+        so the test stands down."""
+        payload = b"not a folder marker"
+        try:
+            self.put("slashy/data/", payload)
+            stored = self.body("slashy/data/")
+        except botocore.exceptions.ClientError as exc:
+            self.skipTest(f"backend refuses a body on a '/' key: {exc}")
+        if stored != payload:
+            self.skipTest("backend does not keep a body on a '/' key")
+        self.put("slashy/plain.txt", b"plain")
+        manifest = self.model.copy_prefix_to_model(
+            "slashy/", self.dest, "slashy-copy/")
+        self.assertEqual(sorted(manifest),
+                         ["slashy/data/", "slashy/plain.txt"])
+        self.assertEqual(self.dest_body("slashy-copy/data/"), payload)
+        self.assertEqual(self.dest_body("slashy-copy/plain.txt"), b"plain")

@@ -78,12 +78,12 @@ class AccessMixin:
             # two fields, and rebuilding the document from them deleted the
             # TargetGrants and the TargetObjectKeyFormat (partitioned
             # prefixes) a bucket had been given elsewhere.
-            try:
-                current = (self._optional_document(
-                    self.client.get_bucket_logging) or {}).get(
-                        "LoggingEnabled") or {}
-            except Exception:
-                current = {}
+            # "Not configured" is already None here, so anything raised is a
+            # read that really failed (AccessDenied, a throttle). Writing on
+            # regardless deleted exactly the fields this read exists to keep.
+            current = (self._optional_document(
+                self.client.get_bucket_logging) or {}).get(
+                    "LoggingEnabled") or {}
             enabled = {field: current[field]
                        for field in ("TargetGrants", "TargetObjectKeyFormat")
                        if current.get(field)}

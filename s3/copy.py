@@ -229,7 +229,11 @@ class CopyMixin:
                         dst_model.create_folder(target, log_fn=log_fn)
                     copied.append(key)
                 continue
-            if key.endswith("/"):
+            # Only an EMPTY key ending in "/" is a folder marker. S3 allows
+            # one with a body, and recreating that as an empty placeholder
+            # "copied" it as nothing -- after which a move deleted the
+            # original, the key being in the manifest.
+            if key.endswith("/") and not int(_size or 0):
                 dst_model.create_folder(target + rel, log_fn=log_fn)
                 copied.append(key)
                 continue
@@ -370,7 +374,8 @@ class CopyMixin:
 
     def _copy_multipart(self, src_key, dst_key, *, size, dst_bucket="",
                         src_bucket="", create_args=None, log_fn=None,
-                        cancel_event=None, source_head=None):
+                        cancel_event=None, source_head=None,
+                        source_version_id=""):
         """
         Server-side copy of an object too large for a single CopyObject.
 
@@ -383,6 +388,14 @@ class CopyMixin:
         CopySourceIfMatch (and its VersionId, where it has one).
         *source_head* is the caller's own HEAD of the source; ``None`` means
         nobody looked, and the source is asked.
+
+        *source_version_id* names the version to copy when the caller means
+        one in particular rather than whatever is current -- restoring an old
+        version. It is honoured even when it is "null": for an ordinary copy
+        a "null" VersionId in the HEAD only says the bucket is unversioned
+        and is left out, but a restore of the "null" version of a versioned
+        key must read THAT version, not the current one. The source's tags
+        are read from the same version.
         """
         self._guard_write()
         dst_bucket = dst_bucket or self.bucket
@@ -394,8 +407,12 @@ class CopyMixin:
         # so a concurrent overwrite cannot assemble unrelated revisions or
         # silently copy only the old length of a growing object.
         head = source_head
+        source_version_id = str(source_version_id or "")
         if head is None:
-            head = self.client.head_object(Bucket=src_bucket, Key=src_key)
+            head_args = {"Bucket": src_bucket, "Key": src_key}
+            if source_version_id:
+                head_args["VersionId"] = source_version_id
+            head = self.client.head_object(**head_args)
         if head.get("ContentLength") is not None:
             size = head["ContentLength"]
         size = int(size)
@@ -406,12 +423,15 @@ class CopyMixin:
         part = self.copy_part_size(size, self.multipart_chunksize_bytes)
         total_parts = max(1, (size + part - 1) // part)
         copy_source = {"Bucket": src_bucket, "Key": src_key}
-        if version not in (None, "", "null"):
+        if source_version_id:
+            copy_source["VersionId"] = source_version_id
+        elif version not in (None, "", "null"):
             copy_source["VersionId"] = version
 
         create = dict(create_args or {})
         if "Tagging" not in create:
-            tagging = self._source_tagging(src_bucket, src_key, log_fn=log_fn)
+            tagging = self._source_tagging(src_bucket, src_key, log_fn=log_fn,
+                                           version_id=source_version_id)
             if tagging:
                 create["Tagging"] = tagging
         # Without the pin, a source replaced while its parts were being

@@ -27,7 +27,11 @@ SYNC_MTIME_TOLERANCE_SEC = 2.0
 # pane comparison should not sit reading one enormous file for minutes. A
 # file over this is reported "unverified" rather than guessed at either way.
 COMPARE_HASH_LIMIT = 512 * 1024 * 1024
-_EXCLUDE_TOKEN = re.compile(r'"([^"]*)"|\'([^\']*)\'|([^,\s"\']+)')
+# A quote only quotes at the START of a pattern. Inside a bare one it is a
+# character of the name: "John's/" used to be cut at the apostrophe into
+# "John" and "s/", which excluded two unrelated names and, with delete on,
+# removed the folder the user had excluded.
+_EXCLUDE_TOKEN = re.compile(r'"([^"]*)"|\'([^\']*)\'|([^,\s]+)')
 
 
 def split_exclude_text(text) -> list:
@@ -74,10 +78,22 @@ def build_exclude_matcher(patterns):
         is_dir = pattern.endswith("/")
         while pattern.startswith("./"):
             pattern = pattern[2:]
+        # "**/x" is the gitignore/rsync way to say "x at any depth". Left
+        # to fnmatch it needs a literal "/" before x, so it matched every
+        # nested x and missed the one at the root -- which was then
+        # transferred, or deleted as an extra, though excluded.
+        anywhere = False
+        while pattern.startswith("**/"):
+            pattern = pattern[3:]
+            anywhere = True
         pattern = pattern.strip("/")
         if not pattern:
             continue
-        (dir_patterns if is_dir else globs).append(pattern)
+        target = dir_patterns if is_dir else globs
+        target.append(pattern)
+        if anywhere and "/" in pattern:
+            # A bare name already matches at any depth; a path does not.
+            target.append("*/" + pattern)
 
     def _fm(text, pattern):
         # A literal match first: "[old]/" or "Photos [2024]" names a folder,
