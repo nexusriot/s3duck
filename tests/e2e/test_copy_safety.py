@@ -26,6 +26,9 @@ class MultipartCopySafetyTests(ServerCase):
         model = make_model(bucket=self.bucket)
         model.transfer_concurrency = 1
         model.set_multipart_sizes(chunksize_mb=5)
+        # Two parts, so there is a second one to refuse: the server-side
+        # part size is far larger than this object by default.
+        model.server_copy_part_bytes = 5 * 1024 * 1024
         client = model.client
         original_copy = client.upload_part_copy
 

@@ -1415,11 +1415,13 @@ class PurgeWithoutMultiDeleteTests(unittest.TestCase):
             }],
             mpu_pages=[{}])
         self._model(client).empty_bucket("bkt", batch_size=1)
+        # The fake reports versioning on, so the versions go first: by-key
+        # deletes first would only add a marker per object to remove again.
         self.assertEqual(client.calls_of("delete_object"), [
-            {"Bucket": "bkt", "Key": "a.txt"},
-            {"Bucket": "bkt", "Key": "b.txt"},
             {"Bucket": "bkt", "Key": "old.txt", "VersionId": "v0"},
             {"Bucket": "bkt", "Key": "gone.txt", "VersionId": "dm0"},
+            {"Bucket": "bkt", "Key": "a.txt"},
+            {"Bucket": "bkt", "Key": "b.txt"},
         ])
         self.assertEqual(len(client.calls_of("delete_objects")), 1,
                          "asked again after being told no")

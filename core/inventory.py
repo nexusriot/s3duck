@@ -27,6 +27,9 @@ def summarize_configuration(raw) -> dict:
         "destination_bucket": arn.rsplit(":", 1)[-1] if arn else "",
         "destination_prefix": str(dest.get("Prefix") or ""),
         "format": str(dest.get("Format") or ""),
+        # A configuration can cover one prefix only; its report then says
+        # nothing about the rest of the bucket.
+        "filter_prefix": str((raw.get("Filter") or {}).get("Prefix") or ""),
         "frequency": str((raw.get("Schedule") or {}).get("Frequency") or ""),
         "fields": list(raw.get("OptionalFields") or []),
         "versions": str(raw.get("IncludedObjectVersions") or ""),

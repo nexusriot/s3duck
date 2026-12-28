@@ -15,6 +15,7 @@ from core.queue_state import (
     restore_rows, serialize_pending, split_restorable, sse_c_md5,
 )
 from core.naming import _human_bytes
+from core.request_meter import RequestMeter, format_counts, merge_counts
 from datetime import datetime
 from model import plan_prefix_download, prefix_of
 from ui.constants import (
@@ -34,11 +35,19 @@ except ImportError:
 
 
 # Jobs whose worker reports bytes; the rest only count rows.
-BYTE_METHODS = ("upload", "download", "sync", "zip_download")
+BYTE_METHODS = ("upload", "download", "sync", "zip_download",
+                "download_versions")
 _PROGRESS_PREFIX = {
     "download": "Downloading…", "upload": "Uploading…",
     "sync": "Syncing…", "zip_download": "Archiving…",
+    "download_versions": "Downloading…",
 }
+
+
+def _priced(model) -> bool:
+    """Whether AWS list prices mean anything for this model's endpoint."""
+    is_aws = getattr(model, "is_aws_endpoint", None)
+    return bool(is_aws is not None and is_aws())
 
 
 class TransferQueueMixin:
@@ -61,6 +70,9 @@ class TransferQueueMixin:
         source = (getattr(self, "credential_process", "")
                   or getattr(self, "aws_profile", ""))
         identity = f"minted:{source}" if source else str(model.access_key or "")
+        if model.credential_source is not None:
+            # An assumed role is the role on top of the above.
+            identity = model.credential_source.identity
         return {"profile": self.profile_name,
                 "endpoint": model.profile_endpoint_url,
                 "region": model.profile_region,
@@ -261,7 +273,8 @@ class TransferQueueMixin:
                                 source_bucket="", dest_model=None,
                                 source_model=None, if_none_match=False,
                                 origin=None, bucket=None, auto_retries=0,
-                                start_paused=False):
+                                start_paused=False, prelisted=None,
+                                label=""):
         """
         Queue *job* and return its entry, or None when nothing was queued.
 
@@ -276,6 +289,11 @@ class TransferQueueMixin:
 
         *start_paused* queues it as a paused row (a restored job that must
         not restart unasked).
+
+        *prelisted* is ``{row_index: [(key, size), ...]}``: what a pre-flight
+        check already listed under a row, handed to the worker so it does
+        not list the same prefix again. It goes with the first run only and
+        is never stored -- a retried or restored job lists for itself.
         """
         if not job:
             return None
@@ -302,7 +320,11 @@ class TransferQueueMixin:
         # be retried after a profile switch replaces that shared cache.
         source_model.binding_cache = dict(getattr(source_model, "binding_cache", {}))
 
-        label = self._queue_build_label(method, job)
+        # A job that outlives an MFA session waits for whoever answers here.
+        for model in (source_model, dest_model):
+            self.watch_credentials(model)
+
+        label = label or self._queue_build_label(method, job)
         entry = _QEntry(
             entry_id=self._queue_next_id,
             method=method,
@@ -319,6 +341,7 @@ class TransferQueueMixin:
             profile=self.profile_name,
         )
         entry.auto_retries = int(auto_retries or 0)
+        entry.prelisted = dict(prelisted) if prelisted else None
         entry.footprint = job_footprint(
             method, job, entry.source_bucket or entry.bucket,
             cross_profile=(dest_model is not None
@@ -375,14 +398,23 @@ class TransferQueueMixin:
             "move_to_profile": "Move to profile",
             "restore_versions": "Restore to a point in time",
             "sync_to_profile": "Sync to profile",
+            "set_content_type": "Fix content type of",
+            "set_metadata": "Edit metadata of",
+            "set_acl": "Set ACL of",
+            "set_legal_hold": "Set legal hold on",
+            "set_retention": "Set retention on",
+            "purge_versions": "Permanently delete versions of",
+            "download_versions": "Download versions of",
         }.get(method, method.capitalize())
         return f"{verb} {n} item(s)"
 
     def _start_transfer(self, entry: '_QEntry'):
         method = entry.method
-        mutates = method not in ("download", "zip_download")
+        mutates = method not in ("download", "zip_download",
+                                 "download_versions")
         if mutates:
-            self.invalidate_listing_cache()
+            # Only the listings this job can change, not all of them.
+            self.invalidate_listing_cache_for_job(entry)
         job = entry.job
         need_refresh = entry.need_refresh
 
@@ -399,9 +431,22 @@ class TransferQueueMixin:
         # Its own boto3 client, so a region rebind inside the transfer cannot
         # race whatever the main thread reads from the shared model. The
         # binding cache is still shared, so discoveries are not lost.
-        worker = Worker(self._worker_model_for(entry), job,
+        run_model = self._worker_model_for(entry)
+        meter = RequestMeter()
+        for metered in (run_model, entry.dest_model):
+            if metered is not None:
+                metered.job_meter = meter
+        worker = Worker(run_model, job,
                         dest_model=entry.dest_model,
                         if_none_match=entry.if_none_match)
+        # The listing the pre-flight already paid for, by job row. Taken off
+        # the entry as it is handed over: it describes the rows of the job as
+        # first queued, and a resume drops finished rows and renumbers the
+        # rest, so any later run lists for itself.
+        prelisted = getattr(entry, "prelisted", None)
+        entry.prelisted = None
+        if prelisted:
+            worker.prelisted = prelisted
         worker.moveToThread(thread)
 
         entry.thread = thread
@@ -506,9 +551,14 @@ class TransferQueueMixin:
             # Includes partial failures/cancellation and jobs whose caller
             # does not refresh the visible folder (e.g. storage-class edits).
             if mutates:
-                self.invalidate_listing_cache()
+                self.invalidate_listing_cache_for_job(entry)
             if self._closing:
                 return
+            entry.requests = merge_counts(entry.requests, meter.snapshot())
+            entry.requests_text = format_counts(
+                entry.requests, priced=_priced(run_model))
+            if entry.requests_text:
+                self.log(f"{method} sent {entry.requests_text}")
             if entry.pause_requested and not cancelled and not entry.error:
                 # The pause arrived too late to stop anything: the worker
                 # ran to the end. That is a finished job, not a parked one;
@@ -549,6 +599,8 @@ class TransferQueueMixin:
             self._persist_queue()
             # Follow-up work a feature hung on the job: a two-way sync
             # records what both sides now agree on, however the run ended.
+            if mutates:
+                self.cdn_after_job(entry)
             finished = getattr(entry, "on_finished", None)
             if finished is not None:
                 try:
@@ -573,7 +625,10 @@ class TransferQueueMixin:
                     entry.full_job, since=entry.started_at, bucket=entry.bucket)
 
             if need_refresh:
-                QTimer.singleShot(0, lambda: self.navigate(force=True))
+                # Patched into the rows on screen when the job's outcome is
+                # fully known; otherwise one relist, shared by every job
+                # that ends within the same few hundred milliseconds.
+                self.refresh_after_job(entry)
 
         worker.finished.connect(_on_worker_finished)
         worker.finished.connect(thread.quit)
@@ -1047,6 +1102,8 @@ class TransferQueueMixin:
         # Recorded for "Run again": the rows are bare keys, and a replay
         # against whatever bucket and profile are open by then would act on
         # the wrong objects.
+        if getattr(entry, "requests_text", ""):
+            record["requests"] = entry.requests_text
         if entry.bucket is not None:
             record["bucket"] = entry.bucket
         if entry.profile is not None:
@@ -1066,6 +1123,25 @@ class TransferQueueMixin:
         entries = self.load_transfer_history()
         entries.insert(0, record)
         self._save_transfer_history(entries)
+
+    def request_usage_text(self) -> str:
+        """Every request of this session by operation, and what they cost."""
+        counts = self.data_model.request_meter.snapshot()
+        if not counts:
+            return "No requests have been sent in this session."
+        priced = _priced(self.data_model)
+        lines = [format_counts(counts, priced=priced), ""]
+        lines += [f"{count:,}  {operation}" for operation, count in
+                  sorted(counts.items(), key=lambda item: (-item[1], item[0]))]
+        if priced:
+            lines += ["", "The amount is an estimate at S3 Standard list "
+                          "prices in us-east-1. Data transfer and storage "
+                          "are not included."]
+        return "\n".join(lines)
+
+    def show_request_usage(self):
+        QMessageBox.information(
+            self, "Requests this session", self.request_usage_text())
 
     def clear_transfer_history(self):
         self._save_transfer_history([])
@@ -1098,6 +1174,14 @@ class TransferQueueMixin:
                 "out from both sides as they were then, and replaying it now "
                 "could delete or overwrite files changed since. Open Sync "
                 "again to compare and review a fresh plan.")
+            return
+        if method == "purge_versions":
+            # A "null" version is whatever was written last; by now it may
+            # name an object nobody asked to delete.
+            self._refuse_history_rerun(
+                "A permanent delete of versions cannot be re-run from "
+                "history. Open Tools → Versions and deleted objects… and "
+                "choose the versions again.")
             return
         if entry.get("profile") not in (None, self.profile_name):
             # The clearer half of the origin check below, worth its own
@@ -1365,21 +1449,32 @@ class TransferQueueMixin:
         so Skip can only drop the whole folder. Returns a set, or None if the
         scan failed or was cancelled and the caller should abort.
         """
+        # Whatever an earlier check left behind is not this download's.
+        self._folder_listings = {}
         if not folder_entries:
             return set()
         clone = self.data_model.clone_for_worker()
+        listings = {}
 
         def _scan(_w):
             hits = set()
             for entry in folder_entries:
                 key, _local, _size, folder_path = entry
                 listed = list(clone.get_keys(prefix_of(key)))
+                # Kept only when it is the very listing the worker would
+                # make: the worker lists the row's key as written.
+                if prefix_of(key) == key:
+                    listings[tuple(entry)] = listed
                 plan = plan_prefix_download(key, folder_path, listed)
                 if any(os.path.exists(path) for _k, path, _s in plan.files):
                     hits.add(plan.base_dir)
             return hits
 
         result, exc = self._run_with_progress("Checking local folder…", _scan)
+        if exc is None and result is not None:
+            # Only a scan that ran to the end: a failed or cancelled one
+            # leaves listings that stop part-way through a folder.
+            self._folder_listings = listings
         if exc is not None:
             if QMessageBox.question(
                 self, "Checking local folder",
@@ -1391,6 +1486,24 @@ class TransferQueueMixin:
         if result is None:
             return None  # cancelled
         return set(result)
+
+    def _take_folder_listings(self, job) -> dict:
+        """
+        ``{row_index: [(key, size), ...]}`` for the folder rows of *job* that
+        the overwrite check just listed -- the worker's ``prelisted``.
+
+        The check has to list every folder to learn what it would write, and
+        the download then listed each one again: two LISTs per thousand
+        objects where one answers both. The listing is as old as the
+        confirmation dialog it fed and is used by the first run only.
+        Taken, not read: nothing may hand the same listing to a later job.
+        """
+        listings = self.__dict__.pop("_folder_listings", None) or {}
+        if not listings:
+            return {}
+        return {index: listings[tuple(row)]
+                for index, row in enumerate(job)
+                if tuple(row) in listings}
 
     def _destination_conflicts(self, dst_keys, dst_bucket=None, dest_model=None):
         """
@@ -1456,6 +1569,8 @@ class TransferQueueMixin:
             sections.append(
                 "== Last failure ==\n"
                 f"{latest.method}: {latest.label}\n{latest.error_details}")
+        # What the log timer has not shown yet belongs in the report too.
+        self.flush_log()
         tail = self.log_file.tail(log_lines)
         if not tail:
             tail = "\n".join(
@@ -1495,7 +1610,7 @@ class TransferQueueMixin:
         on the server and a confusing error, so this offers the refresh first.
         """
         state, label = self.credential_state()
-        if state in ("none", "ok"):
+        if state in ("none", "ok") or self.credentials_renew_themselves():
             return True
         if self.can_refresh_credentials():
             question = (

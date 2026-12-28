@@ -260,6 +260,26 @@ class BatchJobDialog(QDialog):
         return page
 
 
+    def prefill(self, preset):
+        """
+        Fill the form from a bulk edit: "operation" and, as they apply,
+        "prefix", "tags" (as typed text), "days", "tier", "storage_class".
+        """
+        index = self.operation.findData(preset.get("operation"))
+        if index >= 0:
+            self.operation.setCurrentIndex(index)
+        if "prefix" in preset:
+            self.prefix.setText(preset["prefix"])
+        if preset.get("tags"):
+            self.tags.setText(preset["tags"])
+        if preset.get("days"):
+            self.restore_days.setValue(int(preset["days"]))
+        for name, combo in (("tier", self.restore_tier),
+                            ("storage_class", self.class_change)):
+            at = combo.findData(preset.get(name)) if preset.get(name) else -1
+            if at >= 0:
+                combo.setCurrentIndex(at)
+
     def _operation_changed(self):
         self.params.setCurrentIndex(self.operation.currentIndex())
         # A restore only makes sense for archived objects; saying so in the

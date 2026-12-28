@@ -1,19 +1,24 @@
+from types import SimpleNamespace
+
 from PyQt6 import QtCore
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
-    QFormLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
-    QMessageBox, QPushButton, QVBoxLayout,
+    QFormLayout, QFrame, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+    QMessageBox, QPushButton, QScrollArea, QVBoxLayout,
 )
 
-from core.profile import profile_name_problem
+from core.bucket_names import bucket_name, location_problem
+from core.cdn import cdn_settings_problem
+from core.credentials import RoleSettings
+from core.profile import EXTRA_FIELDS, profile_name_problem
 from utils import (
     str_to_bool, center_on_screen, load_aws_profiles, PROFILE_ACCENTS,
     normalize_accent, expiry_state,
 )
 
 EMPTY_SETTINGS = ("", "", "", "", "", "", "false", "true", "", "false", "",
-                  "", "", "", "", "false", "", "")
+                  "", "", "", "", "false", "", "") + ("",) * len(EXTRA_FIELDS)
 
 
 class SettingsWindow(QDialog):
@@ -44,6 +49,7 @@ class SettingsWindow(QDialog):
             requester_pays,
             proxy_url,
             ca_bundle,
+            *extra,
         ) = settings
         self.setWindowTitle("Profile settings")
         self.resize(640, 320)
@@ -54,6 +60,9 @@ class SettingsWindow(QDialog):
         self.urlLineEdit = QLineEdit()
         self.regionEdit = QLineEdit()
         self.bucketName = QLineEdit()
+        self.bucketName.setToolTip(
+            "Optional. A bucket, an access point (its ARN or alias) or a "
+            "directory bucket (name--azid--x-s3)")
         self.accessKeyEdit = QLineEdit()
         self.secretKeyEdit = QLineEdit()
         self.sessionTokenEdit = QLineEdit()
@@ -63,6 +72,22 @@ class SettingsWindow(QDialog):
         self.proxyEdit = QLineEdit()
         self.caBundleEdit = QLineEdit()
         self.caBundleButton = QPushButton("Browse…")
+        self.roleArnEdit = QLineEdit()
+        self.roleExternalIdEdit = QLineEdit()
+        self.roleSessionNameEdit = QLineEdit()
+        self.roleDurationEdit = QLineEdit()
+        self.mfaSerialEdit = QLineEdit()
+        self.cdnDistributionEdit = QLineEdit()
+        self.cdnPathMapEdit = QLineEdit()
+        # In the order of EXTRA_FIELDS, which is the order they travel in.
+        self.extraEdits = (
+            self.roleArnEdit, self.roleExternalIdEdit,
+            self.roleSessionNameEdit, self.roleDurationEdit,
+            self.mfaSerialEdit, self.cdnDistributionEdit,
+            self.cdnPathMapEdit)
+        self.problemLabel = QLabel()
+        self.problemLabel.setWordWrap(True)
+        self.problemLabel.setStyleSheet("color: #c62828;")
         self.expiryLabel = QLabel()
         self.noSslCheck = QCheckBox()
         self.usePath = QCheckBox()
@@ -93,13 +118,30 @@ class SettingsWindow(QDialog):
         importRow.addWidget(self.importButton)
         importRow.addStretch(1)
         mainLayout = QVBoxLayout()
-        mainLayout.addWidget(self.formGroupBox)
+        # The form has outgrown a small screen; the buttons must not leave it.
+        self.formScroll = QScrollArea()
+        self.formScroll.setWidgetResizable(True)
+        self.formScroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.formScroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.formScroll.setWidget(self.formGroupBox)
+        mainLayout.addWidget(self.formScroll, 1)
         mainLayout.addLayout(importRow)
+        mainLayout.addWidget(self.problemLabel)
         mainLayout.addWidget(self.buttonBox)
         self.setLayout(mainLayout)
+        # As tall as the whole form where the screen has the room.
+        screen = self.screen()
+        room = int(screen.availableGeometry().height() * 0.9) if screen else 800
+        wanted = (self.formGroupBox.sizeHint().height()
+                  + self.buttonBox.sizeHint().height()
+                  + self.importButton.sizeHint().height() + 60)
+        self.resize(max(640, self.formGroupBox.minimumSizeHint().width() + 40),
+                    min(wanted, room))
         self.nameLineEdit.textChanged.connect(self.on_text_changed)
         self.urlLineEdit.textChanged.connect(self.on_text_changed)
         self.regionEdit.textChanged.connect(self.on_text_changed)
+        self.bucketName.textChanged.connect(self.on_text_changed)
         self.accessKeyEdit.textChanged.connect(self.on_text_changed)
         self.secretKeyEdit.textChanged.connect(self.on_text_changed)
         btn_apply = self.buttonBox.button(QDialogButtonBox.StandardButton.Ok)
@@ -135,6 +177,25 @@ class SettingsWindow(QDialog):
         self.caBundleEdit.setPlaceholderText(
             "PEM file to trust — the right answer to a private CA")
         self.caBundleButton.clicked.connect(self.browse_ca_bundle)
+        for edit, value in zip(self.extraEdits, extra):
+            edit.setText(str(value or ""))
+            edit.textChanged.connect(self.on_text_changed)
+        self.roleArnEdit.setPlaceholderText(
+            "arn:aws:iam::123456789012:role/name — blank uses the keys as "
+            "they are")
+        self.roleExternalIdEdit.setPlaceholderText(
+            "Only if the role's trust policy asks for one")
+        self.roleSessionNameEdit.setPlaceholderText(
+            "s3duck — what CloudTrail records")
+        self.roleDurationEdit.setPlaceholderText(
+            "Seconds, 900 to 43200 — blank for the service's default")
+        self.mfaSerialEdit.setPlaceholderText(
+            "arn:aws:iam::123456789012:mfa/name — asks for a code when "
+            "connecting")
+        self.cdnDistributionEdit.setPlaceholderText(
+            "E1ABCDEF2GHIJK — blank leaves the CDN alone")
+        self.cdnPathMapEdit.setPlaceholderText(
+            "site/ = /, media/ = /assets/ — blank if paths are the keys")
         self.noSslCheck.toggled.connect(self._sync_tls_fields)
         self._sync_tls_fields()
         self.noSslCheck.setChecked(str_to_bool(no_ssl_check))
@@ -226,9 +287,13 @@ class SettingsWindow(QDialog):
         if taken:
             problem = "Another profile already has this name"
         taken = bool(problem)
+        extra_problem = self._extra_problem()
+        self.problemLabel.setText(extra_problem)
+        self.problemLabel.setVisible(bool(extra_problem))
         btn_apply.setEnabled(
             bool(self.nameLineEdit.text())
             and not taken
+            and not extra_problem
             and bool(self.urlLineEdit.text())
             and (has_keys or bool(self.credentialProcessEdit.text().strip()))
         )
@@ -236,12 +301,25 @@ class SettingsWindow(QDialog):
         self.nameLineEdit.setStyleSheet(
             "border: 1px solid #c62828;" if taken else "")
 
+    def _extra_problem(self) -> str:
+        """What is wrong with the role or CDN fields, or ""."""
+        duration = self.roleDurationEdit.text().strip()
+        if duration and not duration.isdigit():
+            return "The session duration is a number of seconds"
+        values = {name: edit.text() for name, edit
+                  in zip(EXTRA_FIELDS, self.extraEdits)}
+        return (location_problem(bucket_name(self.bucketName.text()),
+                                 self.urlLineEdit.text().strip())
+                or RoleSettings.of(SimpleNamespace(**values)).problem()
+                or cdn_settings_problem(values["cdn_distribution"],
+                                        values["cdn_path_map"]))
+
     def setRetVal(self):
         self.retrunVal = (
             self.nameLineEdit.text(),
             self.urlLineEdit.text(),
             self.regionEdit.text(),
-            self.bucketName.text(),
+            bucket_name(self.bucketName.text()),
             self.accessKeyEdit.text(),
             self.secretKeyEdit.text(),
             self.noSslCheck.isChecked(),
@@ -256,6 +334,7 @@ class SettingsWindow(QDialog):
             self.requesterPays.isChecked(),
             self.proxyEdit.text().strip(),
             self.caBundleEdit.text().strip(),
+            *(edit.text().strip() for edit in self.extraEdits),
         )
         self.close()
 
@@ -280,10 +359,21 @@ class SettingsWindow(QDialog):
             QLabel("Credential process (refreshes SSO / assumed-role keys)"),
             self.credentialProcessEdit,
         )
+        layout.addRow(QLabel("Assume role (ARN)"), self.roleArnEdit)
+        layout.addRow(QLabel("Role external ID"), self.roleExternalIdEdit)
+        layout.addRow(QLabel("Role session name"), self.roleSessionNameEdit)
+        layout.addRow(QLabel("Session duration"), self.roleDurationEdit)
+        layout.addRow(QLabel("MFA device (serial or ARN)"), self.mfaSerialEdit)
         layout.addRow(
             QLabel("Public base URL (CDN or custom domain for links)"),
             self.publicBaseUrlEdit,
         )
+        layout.addRow(
+            QLabel("CloudFront distribution ID (invalidate changed files)"),
+            self.cdnDistributionEdit)
+        layout.addRow(
+            QLabel("CloudFront path map (key prefix = path)"),
+            self.cdnPathMapEdit)
         layout.addRow(QLabel("HTTP proxy"), self.proxyEdit)
         caRow = QHBoxLayout()
         caRow.addWidget(self.caBundleEdit, 1)

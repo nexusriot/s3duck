@@ -15,6 +15,7 @@ import collections
 from concurrent.futures import ThreadPoolExecutor
 import os
 import tempfile
+import time
 import threading
 
 from tests.e2e.harness import (
@@ -134,6 +135,106 @@ class ModelRequestBudgetTests(ServerCase):
         found = self.model.existing_keys(keys + ["tr/d0/s0/new"])
         self.assertEqual(found, set(keys))
         self.assertEqual(self.counter.snapshot(), {"ListObjectsV2": 1})
+
+    def test_verifying_a_small_download_needs_no_head(self):
+        """The GET's own reply carries the ETag and the checksum."""
+        body = os.urandom(4096)
+        key = self.put("verify/f.bin", body)
+        model = self.model.clone_for_worker()
+        model.verify_downloads = True
+        log = []
+        self.counter.reset()
+        out = os.path.join(self.tmp.name, "v.bin")
+        model.download_file(key, out, self.tmp.name, size=len(body),
+                            log_fn=log.append)
+        self.assertEqual(self.counter.snapshot(), {"GetObject": 1})
+        with open(out, "rb") as handle:
+            self.assertEqual(handle.read(), body)
+        self.assertTrue(any("checksum ok" in line for line in log), log)
+
+    def test_a_download_takes_the_objects_modification_time(self):
+        """What lets the next sync, in either direction, see no change."""
+        key = self.put("mtime/f.bin", b"dated")
+        listed = self.model.client.head_object(
+            Bucket=self.bucket, Key=key)["LastModified"]
+        out = os.path.join(self.tmp.name, "m.bin")
+        self.model.download_file(key, out, self.tmp.name, size=5)
+        self.assertEqual(int(os.path.getmtime(out)), int(listed.timestamp()))
+
+    def test_opening_a_known_bucket_is_one_listing(self):
+        """The folder's own listing proves the remembered binding."""
+        self.put("open/a", b"a")
+        first = make_model(bucket=self.bucket)
+        first.enter_bucket(self.bucket)
+        model = first.clone_for_worker()
+        self.assertTrue(model.adopt_cached_binding(self.bucket))
+        counter = RequestCounter(model.client)
+        model.list("open/")
+        model.confirm_binding(model.last_listing_headers)
+        self.assertEqual(counter.snapshot(), {"ListObjectsV2": 1})
+        self.assertEqual(model.region_name, first.region_name)
+
+    def test_a_write_after_saving_an_empty_file_does_not_wait(self):
+        """REGRESSION: an explicit empty body left the connection stuck, and
+        the next write on it took thirty seconds."""
+        self.model.put_object_body("empty/save.txt", b"")
+        started = time.monotonic()
+        self.model.put_object_body("empty/next.txt", b"text")
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(self.model.get_size("empty/save.txt"), 0)
+
+    def test_a_clone_sends_through_its_parents_client(self):
+        """No new client, so no new connection pool: the counter hooked on
+        the parent's client sees what the clone sends."""
+        self.put("clone-budget/a", b"a")
+        clone = self.model.clone_for_worker()
+        self.counter.reset()
+        clone.get_keys("clone-budget/")
+        self.assertEqual(self.counter.snapshot(), {"ListObjectsV2": 1})
+
+    def test_the_size_of_one_file_does_not_page_its_siblings(self):
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(lambda i: self.put(f"sib/app.{i:04d}", b"s"),
+                          range(1100)))
+        self.put("sib/app", b"exact")
+        self.counter.reset()
+        self.assertEqual(self.model.get_size("sib/app"), 5)
+        self.assertEqual(self.counter.snapshot(), {"ListObjectsV2": 1})
+
+    def test_the_versions_of_one_key_do_not_page_its_siblings(self):
+        # Reuses the siblings above when that test ran first; needs only
+        # that more than one page of them exists.
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(lambda i: self.put(f"vsib/app.{i:04d}", b"s"),
+                          range(1100)))
+        self.put("vsib/app", b"exact")
+        self.counter.reset()
+        versions = self.model.list_object_versions("vsib/app")
+        self.assertEqual(len(versions), 1)
+        self.assertEqual(self.counter.snapshot(), {"ListObjectVersions": 1})
+
+    def test_emptying_a_versioned_bucket_deletes_each_version_once(self):
+        name = unique_bucket("budgetv")
+        self.model.client.create_bucket(Bucket=name)
+        try:
+            self.model.client.put_bucket_versioning(
+                Bucket=name, VersioningConfiguration={"Status": "Enabled"})
+            for i in range(30):
+                self.model.client.put_object(
+                    Bucket=name, Key=f"k{i:02d}", Body=b"v")
+            model = make_model(bucket=name)
+            model.enter_bucket(name)
+            counter = RequestCounter(model.client)
+            model.empty_bucket(name)
+            ops = counter.snapshot()
+            # One batch: by-key deletes first would have written thirty
+            # markers and needed a second batch to remove them.
+            self.assertEqual(ops.get("DeleteObjects"), 1, ops)
+            left = self.model.client.list_object_versions(Bucket=name)
+            self.assertFalse(left.get("Versions"))
+            self.assertFalse(left.get("DeleteMarkers"))
+        finally:
+            purge_bucket(self.model.client, name)
 
     def test_a_size_that_went_stale_still_downloads_every_byte(self):
         key = self.put("stale/obj", b"short")

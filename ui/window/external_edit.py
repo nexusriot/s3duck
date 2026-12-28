@@ -196,6 +196,7 @@ class ExternalEditMixin:
                 state["etag"] = DataModel.normalize_etag(result)
             state["seen"] = now
             self.log(f"saved {path} back to {state['bucket']}/{key}")
+            self.cdn_changed(state["model"], [(state["bucket"], key, False)])
             self.statusBar().showMessage(f"Saved {key}", 3000)
         elif isinstance(exc, DataModel.PreconditionFailed):
             self._resolve_edit_conflict(path, state, now)
@@ -288,7 +289,10 @@ class ExternalEditMixin:
                     lambda _w, _m=state["model"], _k=key, _d=data, _e=etag:
                     _m.put_object_body(_k, _d, if_match=_e,
                                        preserve_properties=True))
-                if exc is not None:
+                if exc is None:
+                    self.cdn_changed(
+                        state["model"], [(state["bucket"], key, False)])
+                else:
                     # The edited file lives in the session's temp workspace,
                     # which is removed when the window closes -- and this is
                     # the window closing. Reporting the failure and carrying

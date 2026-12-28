@@ -125,6 +125,8 @@ def _listing_menu(window, builder, ixs, entry, raw_name, upload_path, key,
                 "Upload -> %s" % here, window.upload)
     builder.add("folder", "folder_24px.svg",
                 "Upload folder -> %s" % here, window.upload_folder)
+    builder.add("folder", "folder_24px.svg", "Upload folder with filter…",
+                window.upload_folder_filtered)
     builder.add("folder-new", "create_new_folder_24px.svg", "Create folder",
                 window.new_folder)
     builder.add("edit-find", "document_24px.svg", "Search here…",
@@ -138,6 +140,9 @@ def _listing_menu(window, builder, ixs, entry, raw_name, upload_path, key,
 
     builder.add("document-open-recent", "document_24px.svg",
                 "Bucket versioning…", window.bucket_versioning_ui)
+    builder.add("document-open-recent", "document_24px.svg",
+                "Versions and deleted objects…",
+                lambda: window.open_version_browser(), mutates=False)
     builder.add("edit-clear-history", "delete_24px.svg",
                 "Incomplete uploads…", window.show_incomplete_uploads)
     builder.add("folder-sync", "refresh_24px.svg",
@@ -155,6 +160,9 @@ def _listing_menu(window, builder, ixs, entry, raw_name, upload_path, key,
                         lambda: window.open_point_in_time(key))
         builder.add("emblem-downloads", "download_24px.svg", "Download",
                     window.download, mutates=False)
+        builder.add("emblem-downloads", "download_24px.svg",
+                    "Download with filter…",
+                    lambda: window.download_filtered(), mutates=False)
         if is_file:
             builder.add("document-open", "folder_24px.svg", "Open / preview",
                         lambda: window.open_or_preview(key), mutates=False)
@@ -175,6 +183,10 @@ def _listing_menu(window, builder, ixs, entry, raw_name, upload_path, key,
                         "Make public + copy URL…",
                         lambda: window.make_public_and_copy(key))
         builder.add("edit-delete", "delete_24px.svg", "Delete", window.delete)
+        if model.cdn_distribution:
+            builder.add("view-refresh", "refresh_24px.svg",
+                        "Invalidate CDN cache…",
+                        lambda: window.invalidate_cdn_ui())
         if in_trash(model.current_folder or ""):
             builder.add("edit-undo", "refresh_24px.svg", "Restore from trash",
                         lambda: window.restore_from_trash())
@@ -188,6 +200,17 @@ def _listing_menu(window, builder, ixs, entry, raw_name, upload_path, key,
                     "Download as ZIP…", window.download_as_zip, mutates=False)
         builder.add("document-properties", "settings_24px.svg",
                     "Edit tags on selection…", window.bulk_tags)
+        builder.add("document-properties", "settings_24px.svg",
+                    "Edit metadata on selection…",
+                    lambda: window.bulk_metadata())
+        builder.add("dialog-password", "settings_24px.svg",
+                    "Set ACL on selection…", lambda: window.bulk_acl())
+        builder.add("channel-secure", "ok_24px.svg",
+                    "Legal hold on selection…",
+                    lambda: window.bulk_legal_hold())
+        builder.add("channel-secure", "ok_24px.svg",
+                    "Retention on selection…",
+                    lambda: window.bulk_retention())
         builder.add("edit-copy", "copy_24px.svg", "Copy / Move to…",
                     window.copy_move)
         # Not stripped on a read-only profile: copying data OUT reads the

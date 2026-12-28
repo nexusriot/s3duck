@@ -55,6 +55,7 @@ class SecondPanePathTests(unittest.TestCase):
         with open(os.path.join(self.tmp.name, "f.txt"), "wb") as handle:
             handle.write(b"x")
         self.mw = types.SimpleNamespace(
+            watch_credentials=lambda _model: None,
             log=Mock(), settings=None, profile_name="me",
             pane_transfer_from_second=Mock())
         self.remote = _Remote({

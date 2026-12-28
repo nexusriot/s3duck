@@ -11,9 +11,7 @@ import sys
 import tempfile
 import threading
 import time
-from datetime import datetime
 
-from botocore.compat import compat_shell_split
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
@@ -42,6 +40,7 @@ from PyQt6.QtGui import QCursor, QIcon, QTransform
 from PyQt6.QtWidgets import QApplication, QProgressDialog
 # is_transient_error and its tables live in core.errors so the s3 layer can
 # use them; re-exported here for existing callers.
+from core.credentials import parse_expiry  # noqa: F401  (re-exported)
 from core.errors import (  # noqa: F401
     TRANSIENT_ERROR_CODES, TRANSIENT_HTTP_STATUS, is_transient_error)
 from core.local_files import is_transfer_scratch
@@ -723,6 +722,14 @@ class LogFile:
     The log view is capped at a few thousand lines and dies with the window,
     which is fine until someone needs to say what happened an hour ago. Every
     write is best-effort: a full disk must not take the app down with it.
+
+    The file stays open between writes. It used to be opened, appended to and
+    closed once per line, after a stat for the rotation check -- four system
+    calls a line, on the GUI thread, for a job that logs every object it
+    touches. Now a line lands in the handle's buffer and ``flush()`` puts
+    the buffer on disk: the window calls it on its log timer and on the way
+    out, and ``tail()`` and ``close()`` do it themselves, so nothing that
+    was written is ever missing from what is read back.
     """
 
     MAX_BYTES = 2 * 1024 * 1024
@@ -732,6 +739,15 @@ class LogFile:
         self.max_bytes = int(max_bytes)
         self.enabled = bool(self.path)
         self._lock = threading.Lock()
+        self._handle = None
+        # Bytes in the file as far as this writer knows: what it held when
+        # opened plus what has been written since. Corrected from the file
+        # itself on every flush.
+        self._size = 0
+        # The size at which rotation is next attempted; pushed back when an
+        # attempt fails so a file that cannot be renamed is not re-tried on
+        # every single line.
+        self._rotate_at = self.max_bytes
 
     @staticmethod
     def default_path() -> str:
@@ -741,25 +757,95 @@ class LogFile:
     def write(self, line):
         if not self.enabled or not self.path:
             return False
+        data = (str(line).rstrip("\n") + "\n").encode("utf-8")
         try:
             with self._lock:
-                self._rotate_if_needed()
-                os.makedirs(os.path.dirname(self.path), exist_ok=True)
-                with open(self.path, "a", encoding="utf-8") as handle:
-                    handle.write(str(line).rstrip("\n") + "\n")
+                if self._handle is None:
+                    self._open_locked()
+                if self._size >= self._rotate_at:
+                    self._rotate_locked()
+                self._handle.write(data)
+                self._size += len(data)
             return True
         except OSError:
-            # One failed write disables the file rather than repeating the
-            # error for every subsequent line.
-            self.enabled = False
+            self._disable()
             return False
 
-    def _rotate_if_needed(self):
+    def flush(self):
+        """
+        Put what has been written on disk; True when the file is current.
+
+        Also where a file that was moved or removed under the open handle is
+        noticed: another window rotating the shared log, or the user deleting
+        it, would otherwise leave every later line going to a file nobody can
+        find. The handle is dropped and the next write opens the path again.
+        """
+        if not self.enabled:
+            return False
         try:
-            if os.path.getsize(self.path) < self.max_bytes:
-                return
+            with self._lock:
+                if self._handle is None:
+                    return True
+                self._handle.flush()
+                mine = os.fstat(self._handle.fileno())
+                self._size = mine.st_size
+                try:
+                    there = os.stat(self.path)
+                    same = (there.st_ino, there.st_dev) == (
+                        mine.st_ino, mine.st_dev)
+                except OSError:
+                    same = False
+                if not same:
+                    self._close_locked()
+            return True
         except OSError:
-            return
+            self._disable()
+            return False
+
+    def close(self):
+        """Flush and release the file. A later write opens it again."""
+        try:
+            with self._lock:
+                self._close_locked()
+        except OSError:
+            self._disable()
+
+    def __del__(self):
+        # A LogFile replaced or dropped without close() still gets its last
+        # lines; never raises, whatever state the interpreter is in.
+        try:
+            handle, self._handle = self._handle, None
+            if handle is not None:
+                handle.close()
+        except Exception:
+            pass
+
+    def _open_locked(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        self._handle = open(self.path, "ab")
+        self._size = os.fstat(self._handle.fileno()).st_size
+        self._rotate_at = self.max_bytes
+
+    def _close_locked(self):
+        handle, self._handle = self._handle, None
+        if handle is not None:
+            handle.close()
+
+    def _disable(self):
+        # One failed write disables the file rather than repeating the
+        # error for every subsequent line.
+        self.enabled = False
+        handle, self._handle = self._handle, None
+        if handle is not None:
+            try:
+                handle.close()
+            except (OSError, ValueError):
+                pass    # the buffer it could not write is what failed
+
+    def _rotate_locked(self):
+        # Closed first: the rename must see everything written so far, and
+        # Windows will not rename a file this process still holds open.
+        self._close_locked()
         backup = self.path + ".1"
         try:
             if os.path.exists(backup):
@@ -767,9 +853,15 @@ class LogFile:
             os.replace(self.path, backup)
         except OSError:
             pass
+        self._open_locked()
+        if self._size >= self.max_bytes:
+            # Could not be moved aside (held open elsewhere, say). Keep
+            # writing to it and ask again after another slice of growth.
+            self._rotate_at = self._size + max(1, self.max_bytes // 4)
 
     def tail(self, lines=200) -> str:
         """The last *lines* of the log, or "" when there is no file."""
+        self.flush()
         try:
             with open(self.path, encoding="utf-8", errors="replace") as handle:
                 return "".join(handle.readlines()[-int(lines):])
@@ -1272,38 +1364,6 @@ def scan_local_tree(root, *, strict=False) -> dict:
     return out
 
 
-def parse_expiry(value) -> float:
-    """
-    Read a credential expiry into epoch seconds; 0 when there is not one.
-
-    Accepts what the various credential helpers actually write: RFC 3339 with
-    a ``Z`` or an offset, a naive local timestamp, or a bare epoch. Anything
-    unparseable is treated as absent — a profile must not become unusable
-    because a helper invented a new format.
-    """
-    if value is None:
-        return 0.0
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return float(value) if value > 0 else 0.0
-    text = str(value).strip()
-    if not text:
-        return 0.0
-    try:
-        number = float(text)
-    except ValueError:
-        pass
-    else:
-        return number if number > 0 else 0.0
-    candidate = text[:-1] + "+00:00" if text.endswith("Z") else text
-    try:
-        parsed = datetime.fromisoformat(candidate)
-    except ValueError:
-        return 0.0
-    if parsed.tzinfo is None:
-        parsed = parsed.astimezone()
-    return float(parsed.timestamp())
-
-
 def format_duration(seconds) -> str:
     """A short human span: 2d, 3h 20m, 14m, 45s."""
     total = int(max(0, seconds))
@@ -1353,6 +1413,10 @@ def run_credential_process(command, timeout=60) -> dict:
     text = str(command or "").strip()
     if not text:
         raise CredentialProcessError("No credential process is configured.")
+    # Imported here, not at the top: botocore.compat drags in urllib3 and
+    # most of botocore (~90 ms), and this module is imported by the launcher
+    # before its first paint.
+    from botocore.compat import compat_shell_split
     try:
         # botocore's splitter, as the AWS CLI uses: plain shlex is POSIX-only
         # and turns C:\path\creds.exe into C:pathcreds.exe on Windows.
@@ -1476,6 +1540,34 @@ def load_aws_profiles(credentials_path=None, config_path=None) -> dict:
     # Drop config-only profiles that can produce neither keys nor a command.
     return {n: v for n, v in profiles.items()
             if v.get("access_key") or v.get("credential_process")}
+
+
+def credential_mint(credential_process="", aws_profile=""):
+    """
+    A callable that returns fresh keys for a profile, or None for fixed ones.
+
+    The credential process wins, because it can mint a session without
+    anything else having run first; otherwise the ~/.aws profile the keys
+    were imported from is read again, on the assumption that whatever filled
+    it (aws-vault, saml2aws, ...) keeps it filled.
+    """
+    command = str(credential_process or "").strip()
+    name = str(aws_profile or "").strip()
+    if command:
+        return lambda: run_credential_process(command)
+    if not name:
+        return None
+
+    def reread():
+        entry = load_aws_profiles().get(name) or {}
+        if not entry.get("access_key") and entry.get("credential_process"):
+            return run_credential_process(entry["credential_process"])
+        if not entry.get("access_key"):
+            raise CredentialProcessError(
+                f"Profile '{name}' has no usable credentials in ~/.aws.")
+        return {field: entry.get(field, "") for field in (
+            "access_key", "secret_key", "session_token", "expires")}
+    return reread
 
 
 def center_on_screen(widget):

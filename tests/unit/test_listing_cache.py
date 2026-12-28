@@ -18,8 +18,9 @@ class ListingCacheTests(unittest.TestCase):
         self.assertIsNone(cache.get("b"))
         self.assertIsNotNone(cache.get("a"))
 
-    def test_total_item_bound_and_oversized_listing(self):
-        cache = ListingCache(max_items=3)
+    def test_total_byte_bound_and_oversized_listing(self):
+        # One byte an item, so the bound reads as a count.
+        cache = ListingCache(max_bytes=3, item_bytes=lambda _item: 1)
         cache.put("a", self.payload(2))
         cache.put("b", self.payload(2))
         self.assertIsNone(cache.get("a"))
@@ -27,8 +28,8 @@ class ListingCacheTests(unittest.TestCase):
         self.assertIsNone(cache.get("big"))
         self.assertIsNotNone(cache.get("b"))
 
-    def test_replacement_and_clear_reset_item_count(self):
-        cache = ListingCache(max_items=3)
+    def test_replacement_and_clear_reset_the_byte_count(self):
+        cache = ListingCache(max_bytes=3, item_bytes=lambda _item: 1)
         cache.put("a", self.payload(3))
         cache.put("a", self.payload(1))
         cache.put("b", self.payload(2))

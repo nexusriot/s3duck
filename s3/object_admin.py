@@ -3,11 +3,20 @@
 
 import botocore.exceptions
 import os
+import threading
+import time
 from core.errors import TransferCancelled
 from s3.common import (
     CHECKSUM_ALGORITHMS, CHECKSUM_DIGESTS, KNOWN_CHECKSUM_ALGORITHMS,
+    run_parallel,
 )
 from urllib.parse import quote
+
+# The last complete prefix scan and the timer that drops it ("entry",
+# "timer"). Module-wide on purpose: every dialog works through its own clone
+# of the model, and it is across those that a scan is worth sharing.
+_SHARED_SCAN = {}
+_SHARED_SCAN_LOCK = threading.Lock()
 
 
 class ObjectAdminMixin:
@@ -266,6 +275,15 @@ class ObjectAdminMixin:
                         "is_delete_marker": True,
                         "etag": "",
                     })
+                # Keys come back in order and the exact key sorts first
+                # under its own prefix, so a page that has reached another
+                # key has passed the last of this one. Reading on paged
+                # through every version of every sibling that merely starts
+                # with the name ("logs/app" -> "logs/app.1", "logs/app-2024/…").
+                if any(entry.get("Key") != key
+                       for entry in ((page.get("Versions") or [])
+                                     + (page.get("DeleteMarkers") or []))):
+                    break
             # Newest first; entries without a timestamp sink to the bottom.
             out.sort(
                 key=lambda e: (e["last_modified"] is not None, e["last_modified"]),
@@ -493,6 +511,9 @@ class ObjectAdminMixin:
         # do NOT go through this: their signature covers the host.
         if self.public_base_url:
             return f"{self.public_base_url}/{key}"
+        own = self.location_base_url()
+        if own:
+            return f"{own}/{key}"
         ep = self.endpoint_url.rstrip("/")
         if self._endpoint_has_bucket(ep, self.bucket):
             # virtual-host style: bucket already in the hostname
@@ -563,6 +584,9 @@ class ObjectAdminMixin:
         if log_fn:
             log_fn(f"legal hold {'ON' if on else 'OFF'}: {key}")
 
+    # ListParts calls in flight while sizing incomplete uploads.
+    UPLOAD_SIZING_WORKERS = 8
+
     def list_multipart_uploads(self, prefix: str = "", *, bucket_name: str = None,
                                client_obj=None, with_sizes: bool = False,
                                cancel_event=None, log_fn=None) -> list:
@@ -612,9 +636,12 @@ class ObjectAdminMixin:
                     })
 
             if with_sizes:
-                for entry in out:
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise TransferCancelled("cancelled")
+                # One ListParts per upload, and nothing ties one to the next:
+                # in a row they are what made a bucket with a few hundred
+                # stale uploads take minutes to show. Each entry is written
+                # by the one call that sizes it, and a failure stays that
+                # entry's own (size None) instead of stopping the pool.
+                def _size(entry):
                     try:
                         entry["size"] = self._multipart_upload_size(
                             client, bucket, entry["key"], entry["upload_id"]
@@ -622,6 +649,9 @@ class ObjectAdminMixin:
                     except Exception as exc:
                         if log_fn:
                             log_fn(f"Could not size upload {entry['key']}: {exc}")
+
+                run_parallel(out, _size, self.UPLOAD_SIZING_WORKERS,
+                             cancel_event=cancel_event)
 
             # Newest first; entries without a timestamp sink to the bottom.
             out.sort(
@@ -824,7 +854,11 @@ class ObjectAdminMixin:
         """
         if not self.bucket:
             raise ValueError("Bucket is empty; select a bucket first")
-        resp = self.client.head_object(Bucket=self.bucket, Key=key)
+        return self.metadata_from_head(
+            self.client.head_object(Bucket=self.bucket, Key=key))
+
+    def metadata_from_head(self, resp) -> dict:
+        """What get_object_metadata returns, from a HEAD already made."""
         return {
             "content_type": resp.get("ContentType", "") or "",
             "cache_control": resp.get("CacheControl", "") or "",
@@ -962,45 +996,149 @@ class ObjectAdminMixin:
         )
         return True, guessed
 
+    # How long a finished prefix scan may feed another tool, and how many
+    # rows one may hold: past either it is simply not kept.
+    SHARED_SCAN_TTL = 120.0
+    SHARED_SCAN_MAX_ROWS = 250_000
+    # Rows between two progress reports: one listing page.
+    SCAN_PROGRESS_EVERY = 1000
+
+    def _shared_scan_key(self, bucket) -> tuple:
+        """Who is asking about which bucket; a scan is only ever shared
+        between models that would have listed the same thing."""
+        return (getattr(self, "profile_endpoint_url", "")
+                or getattr(self, "endpoint_url", "") or "",
+                self.credential_identity, bucket)
+
+    @staticmethod
+    def forget_shared_scans():
+        """Drop the kept prefix scan, if any."""
+        with _SHARED_SCAN_LOCK:
+            timer = _SHARED_SCAN.pop("timer", None)
+            _SHARED_SCAN.pop("entry", None)
+        if timer is not None:
+            timer.cancel()
+
+    def _take_shared_scan(self, key, prefix, consumer, stamp):
+        """The kept rows if they answer this request, else None."""
+        with _SHARED_SCAN_LOCK:
+            entry = _SHARED_SCAN.get("entry")
+            if entry is None:
+                return None
+            if (entry["key"] != key or entry["stamp"] != stamp
+                    or not prefix.startswith(entry["prefix"])
+                    or time.monotonic() - entry["at"] > self.SHARED_SCAN_TTL
+                    # The tool that already drew from it is asking again:
+                    # that is a rescan, and a rescan wants the bucket as it
+                    # is now.
+                    or consumer in entry["consumers"]):
+                return None
+            entry["consumers"].add(consumer)
+            return entry["rows"]
+
+    def _keep_shared_scan(self, key, prefix, consumer, stamp, rows):
+        entry = {"key": key, "prefix": prefix, "stamp": stamp,
+                 "consumers": {consumer}, "rows": tuple(rows),
+                 "at": time.monotonic()}
+
+        def _expire():
+            with _SHARED_SCAN_LOCK:
+                if _SHARED_SCAN.get("entry") is entry:
+                    _SHARED_SCAN.pop("entry", None)
+                    _SHARED_SCAN.pop("timer", None)
+
+        # Dropped by the clock, not by the next lookup: nobody may ask
+        # again, and a quarter of a million rows is too much to keep for
+        # as long as the app stays open.
+        timer = threading.Timer(self.SHARED_SCAN_TTL, _expire)
+        timer.daemon = True
+        with _SHARED_SCAN_LOCK:
+            previous = _SHARED_SCAN.get("timer")
+            _SHARED_SCAN["entry"] = entry
+            _SHARED_SCAN["timer"] = timer
+        if previous is not None:
+            previous.cancel()
+        timer.start()
+
+    def shared_prefix_scan(self, prefix: str = "", *, consumer,
+                           bucket_name: str = None, stamp=None,
+                           cancel_event=None, progress_cb=None, log_fn=None):
+        """
+        scan_prefix, shared between the tools that walk a whole prefix.
+
+        Usage, the size explorer and the duplicate finder each need every
+        key under a prefix, and are usually opened one after another on the
+        same place. The first to finish leaves its rows behind for a short
+        while; another *consumer* asking for that prefix, or one inside it,
+        is answered from them with no request at all.
+
+        What keeps a kept scan honest: it expires after SHARED_SCAN_TTL; it
+        is only used while *stamp* (the caller's notion of "nothing has
+        changed since") is the one it was made under; and a consumer never
+        gets its own scan back, so pressing Rescan always rescans. A scan
+        that was cancelled, failed, or outgrew SHARED_SCAN_MAX_ROWS is not
+        kept. ``progress_cb(objects, bytes)`` is called about once a page.
+        """
+        bucket = bucket_name or self.bucket
+        if not bucket:
+            raise ValueError("Bucket is empty; select a bucket first")
+        prefix = prefix or ""
+        key = self._shared_scan_key(bucket)
+        held = self._take_shared_scan(key, prefix, consumer, stamp)
+        if held is not None:
+            if log_fn:
+                log_fn(f"scan of '{prefix}' answered from the one just made")
+            source = (row for row in held if row[0].startswith(prefix))
+            kept = None
+        else:
+            source = self.scan_prefix(
+                prefix, bucket_name=bucket, cancel_event=cancel_event,
+                log_fn=log_fn)
+            kept = []
+        count = 0
+        total = 0
+        for row in source:
+            if cancel_event is not None and cancel_event.is_set():
+                raise TransferCancelled("cancelled")
+            if kept is not None:
+                kept.append(row)
+                if len(kept) > self.SHARED_SCAN_MAX_ROWS:
+                    kept = None
+            count += 1
+            total += row[1]
+            if progress_cb is not None and \
+                    count % self.SCAN_PROGRESS_EVERY == 0:
+                progress_cb(count, total)
+            yield row
+        if progress_cb is not None:
+            progress_cb(count, total)
+        if kept is not None:
+            self._keep_shared_scan(key, prefix, consumer, stamp, kept)
+
     def list_object_digests(self, prefix: str = "", cancel_event=None,
-                            log_fn=None) -> list:
+                            log_fn=None, shared_as: str = "",
+                            stamp=None) -> list:
         """
         Return ``[(key, size, etag, last_modified), ...]`` for every object
         under 'prefix'. ETag and size both come back with ListObjectsV2, so
         content comparison costs no extra request.
+
+        With *shared_as* (a consumer name) the rows may come from, and are
+        left for, shared_prefix_scan. Without it the bucket is always read:
+        a sync plan must never be made from a listing another tool took.
         """
         if not self.bucket:
             raise ValueError("Bucket is empty; select a bucket first")
-
-        def _fetch():
-            out = []
-            paginator = self.client.get_paginator("list_objects_v2")
-            for page in paginator.paginate(Bucket=self.bucket, Prefix=prefix or ""):
-                if cancel_event is not None and cancel_event.is_set():
-                    raise TransferCancelled("cancelled")
-                for obj in page.get("Contents", []) or []:
-                    key = obj.get("Key") or ""
-                    if not key or key.endswith("/"):
-                        continue
-                    out.append((
-                        key,
-                        int(obj.get("Size") or 0),
-                        self.normalize_etag(obj.get("ETag")),
-                        obj.get("LastModified"),
-                    ))
-            return out
-
-        try:
-            return _fetch()
-        except TransferCancelled:
-            raise
-        except Exception as exc:
-            if not self._is_region_error(exc):
-                raise
-            if log_fn:
-                log_fn(f"Region error scanning '{prefix}': {exc}")
-            self.rebind_bucket(log_fn=log_fn)
-            return _fetch()
+        if shared_as:
+            rows = self.shared_prefix_scan(
+                prefix, consumer=shared_as, stamp=stamp,
+                cancel_event=cancel_event, log_fn=log_fn)
+        else:
+            rows = self.scan_prefix(
+                prefix, cancel_event=cancel_event, log_fn=log_fn)
+        return [(key, size, etag, modified)
+                for key, size, _storage, etag, modified in rows
+                if not key.endswith("/")]
 
     def object_fingerprint(self, key: str, version_id: str = "") -> tuple:
         """
@@ -1048,7 +1186,8 @@ class ObjectAdminMixin:
                 return "full", f"{name}:{value}"
 
         etag = self.normalize_etag(resp.get("ETag"))
-        if etag and self.etag_is_md5(etag):
+        if (etag and self.etag_is_md5(etag)
+                and not self.in_directory_bucket()):
             # A single-part object's ETag is the MD5 of its bytes.
             return "full", f"MD5:{etag}"
 

@@ -49,15 +49,47 @@ class BatchOpsMixin:
         except Exception:
             return False
 
+    def _control_cache(self) -> dict:
+        """
+        The dict shared by reference with every clone of this model.
+
+        The jobs monitor clones the model for each button press, so anything
+        remembered on the clone itself was forgotten with it: every Refresh
+        asked STS who the keys belong to and built two clients (70-125 ms
+        each) before its one real request.
+        """
+        cache = getattr(self, "account_cache", None)
+        if cache is None:
+            cache = self.account_cache = {}
+        return cache
+
+    def _control_identity(self) -> tuple:
+        """What a cached answer depends on: the keys, and how they are sent."""
+        return (self._credential_key(),
+                self.proxy_url or "", bool(self.no_ssl_check),
+                self.ca_bundle or "", self.timeout, self.read_timeout,
+                self.retries)
+
     def _control_client(self, service):
-        """A client for an AWS API beside S3, with this profile's settings."""
-        params = {
-            "aws_access_key_id": self.access_key,
-            "aws_secret_access_key": self.secret_key,
-            "region_name": self.batch_region(),
-        }
-        if self.session_token:
-            params["aws_session_token"] = self.session_token
+        """
+        A client for an AWS API beside S3, with this profile's settings.
+
+        Built once per (service, region, credentials) and shared between
+        clones: botocore clients are safe to call from several threads.
+        """
+        cache = self._control_cache()
+        ident = ("client", service, self.batch_region(),
+                 self._control_identity())
+        client = cache.get(ident)
+        if client is None:
+            # Two threads racing here build one client each and the first
+            # stored wins; nothing depends on which.
+            client = cache.setdefault(ident, self._build_control_client(service))
+        return client
+
+    def _build_control_client(self, service):
+        session, params = self._signing_session()
+        params["region_name"] = self.batch_region()
         if self.no_ssl_check:
             params["verify"] = False
         elif self.ca_bundle:
@@ -71,16 +103,20 @@ class BatchOpsMixin:
         if proxies:
             config_args["proxies"] = proxies
         params["config"] = botocore.config.Config(**config_args)
-        return self.session.client(service, **params)
+        return session.client(service, **params)
 
     def batch_account_id(self) -> str:
-        """The account these keys belong to (asked once per model)."""
-        cached = getattr(self, "_batch_account_id", "")
+        """The account these keys belong to (asked once per credentials)."""
+        cache = self._control_cache()
+        # The account is a fact about the keys alone, not about the region or
+        # the route the question took.
+        ident = ("account", self._credential_key()[:2])
+        cached = cache.get(ident)
         if cached:
             return cached
         identity = self._control_client("sts").get_caller_identity()
-        self._batch_account_id = str(identity["Account"])
-        return self._batch_account_id
+        cache[ident] = str(identity["Account"])
+        return cache[ident]
 
     def object_etag(self, bucket, key) -> str:
         """A manifest's ETag, which CreateJob pins the job to."""

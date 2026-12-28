@@ -87,6 +87,9 @@ class PreviewDialog(DialogDismissMixin, QDialog):
         self._dl_worker = None
         self._save_thread = None
         self._save_worker = None
+        # True once an edit has been written back: the only case in which
+        # the caller's cached listing of this object is out of date.
+        self.saved = False
         self._etag = ""
         self._editable = False
         self._editing = False
@@ -344,7 +347,12 @@ class PreviewDialog(DialogDismissMixin, QDialog):
     def stop_threads(self):
         self._stop_media()
         self._stop_load_thread()
-        join_qthread(self._save_thread)
+        if self._save_thread is not None:
+            # Closed before the save reported back. It has run by the end of
+            # the join, and whether it worked is not known here: taken as
+            # done, the worst that follows is one listing too many.
+            join_qthread(self._save_thread)
+            self._mark_saved()
         self._save_thread = None
         self._save_worker = None
 
@@ -484,6 +492,12 @@ class PreviewDialog(DialogDismissMixin, QDialog):
         self._save_thread.finished.connect(self._save_thread.deleteLater)
         self._save_thread.start()
 
+    def _mark_saved(self):
+        self.saved = True
+        if hasattr(self._mw, "cdn_changed"):
+            self._mw.cdn_changed(
+                self._model, [(self._model.bucket, self._key, False)])
+
     def _on_saved(self, result, exc):
         th, self._save_thread, self._save_worker = self._save_thread, None, None
         join_qthread(th)
@@ -498,6 +512,7 @@ class PreviewDialog(DialogDismissMixin, QDialog):
                 QMessageBox.warning(self, "Save", f"Could not save:\n{exc}")
             return
         self._etag = str(result or "")
+        self._mark_saved()
         self._editing = False
         self._text.setReadOnly(True)
         self._edit_btn.setText("Edit")

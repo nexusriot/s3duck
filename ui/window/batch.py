@@ -16,8 +16,11 @@ class BatchOpsWindowMixin:
             return "Open the bucket the job should run on first."
         return self.data_model.batch_unavailable_reason()
 
-    def open_batch_job(self):
-        """Describe and create a job over the open bucket."""
+    def open_batch_job(self, preset=None):
+        """
+        Describe and create a job over the open bucket. *preset* fills the
+        form in (see BatchJobDialog.prefill); the user still decides.
+        """
         reason = self._batch_refusal()
         if reason:
             QMessageBox.information(self, "Batch operations", reason)
@@ -39,6 +42,8 @@ class BatchOpsWindowMixin:
             self, self.data_model, inventory_configs=configs or [],
             role_arn=self.store.get_str(self._batch_role_key(), ""),
             prefix=self.data_model.current_folder or "")
+        if preset:
+            dlg.prefill(preset)
         if dlg.exec() != QDialog.DialogCode.Accepted or not dlg.job_id:
             return dlg
         self.store.set(self._batch_role_key(), dlg.role.text().strip())

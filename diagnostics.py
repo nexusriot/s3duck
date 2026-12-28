@@ -33,6 +33,11 @@ except ImportError:
     _crt_checksums = None
 
 try:
+    import nacl
+except ImportError:
+    nacl = None
+
+try:
     from PyQt6 import QtPdf
 except ImportError:
     QtPdf = None
@@ -173,6 +178,8 @@ def collect(root, *, version="", model=None, profile_name="") -> list:
             ("botocore", getattr(botocore, "__version__", "?")),
             ("cryptography", getattr(cryptography, "__version__", "?")),
             ("awscrt", awscrt_version()),
+            ("PyNaCl", getattr(nacl, "__version__", "installed") if nacl
+             else "not installed (no encrypted vaults)"),
             # Which upload checksums this install can both send and verify
             # locally; the list is built from that, not from what S3 accepts.
             ("Checksums available", ", ".join(CHECKSUM_ALGORITHMS)),

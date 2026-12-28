@@ -4,10 +4,15 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 
+from core.tiering import describe_archive_status
 from utils import (
-    center_on_screen, DialogDismissMixin, join_qthread,
+    center_on_screen, DialogDismissMixin, FuncWorker, join_qthread,
     release_worker_on_finish,
 )
+
+
+# What a row reads while its request is still out.
+LOADING_TEXT = "…"
 
 
 class _SizeWorker(QObject):
@@ -60,12 +65,15 @@ class PropertiesWindow(DialogDismissMixin, QDialog):
         self._size_worker = None
         self._lock_thread = None
         self._lock_worker = None
+        self._head_thread = None
+        self._head_worker = None
 
         self.formGroupBox = QGroupBox("Properties")
         self.keyName = QLabel()
         self.size = QLabel()
         self.eTag = QLabel()
         self.storageClass = QLabel()
+        self.archiveTier = QLabel()
         self.restoreStatus = QLabel()
         self.objectLock = QLabel()
         self.encryption = QLabel()
@@ -82,27 +90,99 @@ class PropertiesWindow(DialogDismissMixin, QDialog):
         btn_apply = self.buttonBox.button(QDialogButtonBox.StandardButton.Ok)
         btn_apply.clicked.connect(self.exit)
 
-        # defaults
         display_key = key if key else "<bucket root>"
-        display_size = "N/A"
-        display_etag = ""
-        display_storage_class = ""
-        display_restore = ""
-        display_encryption = ""
-        display_replication = ""
         display_public_url = ""
-
         is_folder = bool(key) and key.endswith("/")
+
+        try:
+            if not key:
+                # bucket root URL — respect virtual-host endpoints
+                ep = self.model.endpoint_url.rstrip("/")
+                b = (self.model.bucket or "").strip("/")
+                own = self.model.location_base_url()
+                if own:
+                    display_public_url = f"{own}/"
+                elif b and self.model._endpoint_has_bucket(ep, b):
+                    display_public_url = f"{ep}/"
+                else:
+                    display_public_url = f"{ep}/{b}/" if b else ep
+            else:
+                display_public_url = self.model.direct_object_url(key)
+        except Exception:
+            pass
+
+        self.keyName.setText(display_key)
+        self.publicUrl.setText(display_public_url)
 
         # ETag/StorageClass/Restore come from head_object, which only exists
         # for real objects. Folders (prefixes) and implicit folders have no
-        # object to HEAD, so don't let a 404 there abort the rest.
-        if not is_folder:
+        # object to HEAD, so they go straight to the listing.
+        if is_folder:
+            self._show_head(None)
+            self.objectLock.setText("—")
+            self._start_size_calc()
+        else:
+            # The HEAD is a request like any other: on a slow endpoint it
+            # used to hold the whole window until the timeout.
+            for label in (self.size, self.eTag, self.storageClass,
+                          self.archiveTier, self.restoreStatus, self.objectLock,
+                          self.encryption, self.replication):
+                label.setText(LOADING_TEXT)
+            self._start_head(key)
+
+    def _start_head(self, key):
+        try:
+            worker_model = self.model.clone_for_worker()
+        except Exception:
+            worker_model = self.model
+        self._head_thread = QThread(self)
+        self._head_worker = FuncWorker(
+            lambda _w: worker_model.object_properties(key))
+        self._head_worker.moveToThread(self._head_thread)
+        self._head_thread.started.connect(self._head_worker.run)
+        self._head_worker.done.connect(self._on_head)
+        self._head_worker.done.connect(self._head_thread.quit)
+        release_worker_on_finish(self._head_thread, self._head_worker)
+        self._head_thread.finished.connect(self._head_thread.deleteLater)
+        self._head_thread.start()
+
+    def _on_head(self, resp, exc):
+        self._stop_head_thread()
+        if self._dismissing:
+            # Delivered after the dialog was closed mid-load: starting the
+            # follow-up probes now would leave threads nobody joins.
+            return
+        # A 404 here is an implicit folder, not an error to report: the rows
+        # stay empty and the size falls back to a listing, as before.
+        head = resp if exc is None and isinstance(resp, dict) else None
+        has_size = self._show_head(head)
+        state = self.lock_state_from_head(head)
+        if state is not None:
+            self.objectLock.setText(self.lock_summary(state) or "—")
+        else:
+            # Not every backend echoes the lock headers on a HEAD, so their
+            # absence is not proof there is no lock: ask the long way.
+            self._start_lock_probe(self.key)
+        # A prefix has no single size to HEAD, so it needs a recursive listing.
+        # That can span many pages, so never run it on the main thread.
+        if not has_size:
+            self._start_size_calc()
+
+    def _show_head(self, resp) -> bool:
+        """Fill the rows a HEAD answers; True when it carried the size."""
+        display_size = "N/A"
+        display_etag = ""
+        display_storage_class = ""
+        display_archive = ""
+        display_restore = ""
+        display_encryption = ""
+        display_replication = ""
+        if resp is not None:
             try:
-                resp = self.model.object_properties(key)
                 display_etag = (resp.get("ETag") or "").replace('"', "")
                 # StorageClass is omitted by S3 for the default STANDARD tier.
                 display_storage_class = resp.get("StorageClass") or "STANDARD"
+                display_archive = describe_archive_status(resp)
                 display_restore = self.model.parse_restore_status(
                     resp.get("Restore"))
                 display_encryption = describe_encryption(resp)
@@ -116,37 +196,38 @@ class PropertiesWindow(DialogDismissMixin, QDialog):
                     display_size = f"{int(content_length)} Bytes"
             except Exception:
                 pass
-            self._start_lock_probe(key)
-
-        try:
-            if not key:
-                # bucket root URL — respect virtual-host endpoints
-                ep = self.model.endpoint_url.rstrip("/")
-                b = (self.model.bucket or "").strip("/")
-                if b and self.model._endpoint_has_bucket(ep, b):
-                    display_public_url = f"{ep}/"
-                else:
-                    display_public_url = f"{ep}/{b}/" if b else ep
-            else:
-                display_public_url = self.model.direct_object_url(key)
-        except Exception:
-            pass
-
-        self.keyName.setText(display_key)
         self.size.setText(display_size)
         self.eTag.setText(display_etag)
         self.storageClass.setText(display_storage_class)
+        self.archiveTier.setText(display_archive or "—")
         self.restoreStatus.setText(display_restore or "—")
         self.encryption.setText(display_encryption or "—")
         self.replication.setText(display_replication or "—")
-        if is_folder:
-            self.objectLock.setText("—")
-        self.publicUrl.setText(display_public_url)
+        return display_size != "N/A"
 
-        # A prefix has no single size to HEAD, so it needs a recursive listing.
-        # That can span many pages, so never run it on the main thread.
-        if display_size == "N/A":
-            self._start_size_calc()
+    @staticmethod
+    def lock_state_from_head(head):
+        """
+        The Object Lock state a HEAD already carries, or None when it says
+        nothing about one.
+
+        AWS returns the three headers on HEAD for a locked object, which
+        saves GetObjectRetention and GetObjectLegalHold. None means "ask":
+        an unlocked object and a backend that leaves the headers out look
+        the same from here.
+        """
+        head = head or {}
+        mode = head.get("ObjectLockMode")
+        retain = head.get("ObjectLockRetainUntilDate")
+        hold = head.get("ObjectLockLegalHoldStatus")
+        if not (mode or retain or hold):
+            return None
+        return {
+            "supported": True,
+            "mode": str(mode or ""),
+            "retain_until": "" if retain is None else str(retain),
+            "legal_hold": str(hold or ""),
+        }
 
     @staticmethod
     def lock_summary(state) -> str:
@@ -168,7 +249,7 @@ class PropertiesWindow(DialogDismissMixin, QDialog):
 
     def _start_lock_probe(self, key):
         """Ask for the lock state in the background; it is two more calls."""
-        self.objectLock.setText("…")
+        self.objectLock.setText(LOADING_TEXT)
         try:
             worker_model = self.model.clone_for_worker()
         except Exception:
@@ -213,6 +294,11 @@ class PropertiesWindow(DialogDismissMixin, QDialog):
             return
         self.size.setText(f"{int(size)} Bytes")
 
+    def _stop_head_thread(self):
+        thread, self._head_thread = self._head_thread, None
+        self._head_worker = None
+        join_qthread(thread)
+
     def _stop_lock_thread(self):
         thread, self._lock_thread = self._lock_thread, None
         self._lock_worker = None
@@ -223,11 +309,12 @@ class PropertiesWindow(DialogDismissMixin, QDialog):
         join_qthread(th)
 
     def stop_threads(self):
-        # Both probes are parented to this dialog, so one still running when
+        # All three are parented to this dialog, so one still running when
         # the dialog is destroyed aborts the process. The mixin calls this
         # from every way out — Escape included, which used to skip it. A probe
         # still stuck in its request when the join gives up is detached there
         # rather than left attached to a dialog on its way out.
+        self._stop_head_thread()
         self._stop_size_thread()
         self._stop_lock_thread()
 
@@ -247,6 +334,7 @@ class PropertiesWindow(DialogDismissMixin, QDialog):
         layout.addRow(QLabel("Size"), self.size)
         layout.addRow(QLabel("ETag"), self.eTag)
         layout.addRow(QLabel("Storage class"), self.storageClass)
+        layout.addRow(QLabel("Archive tier"), self.archiveTier)
         layout.addRow(QLabel("Restore"), self.restoreStatus)
         layout.addRow(QLabel("Object Lock"), self.objectLock)
         layout.addRow(QLabel("Encryption"), self.encryption)

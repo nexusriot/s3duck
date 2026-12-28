@@ -12,7 +12,9 @@ from core.dedup import (
     find_duplicate_groups, select_redundant_keys, summarize_duplicate_groups,
 )
 from core.naming import _human_bytes
-from model import Model as DataModel, TransferCancelled
+from core.report_source import DUPLICATE_FIELDS, settle_stale_selection
+from model import Model as DataModel, TransferCancelled, run_parallel
+from ui.dialogs.report_source import choose_inventory_report
 from utils import (
     DialogDismissMixin, FuncWorker, join_qthread, release_worker_on_finish,
 )
@@ -28,6 +30,8 @@ class DuplicateFinderDialog(DialogDismissMixin, QDialog):
     """
 
     SIZE_UNITS = (("B", 1), ("KB", 1024), ("MB", 1024 ** 2), ("GB", 1024 ** 3))
+    # GetObjectAttributes calls in flight while confirming candidates.
+    CONFIRM_WORKERS = 12
 
     def __init__(self, parent, main_window, model, prefix):
         super().__init__(parent)
@@ -38,6 +42,10 @@ class DuplicateFinderDialog(DialogDismissMixin, QDialog):
         self._thread = None
         self._worker = None
         self._cancel = None
+        # The inventory report the groups came from, or None for a live scan,
+        # and what it said of each grouped object: {key: (size, etag)}.
+        self._report = None
+        self._reported = {}
 
         self.setWindowTitle(f"Find duplicates — {model.bucket}/{self._prefix}")
         self.resize(900, 600)
@@ -54,13 +62,19 @@ class DuplicateFinderDialog(DialogDismissMixin, QDialog):
         self._min_unit.setCurrentIndex(2)  # MB — tiny files are mostly noise
 
         self._btn_scan = QPushButton("Scan")
-        self._btn_scan.clicked.connect(self._scan)
+        self._btn_scan.clicked.connect(lambda: self._scan())
+        self._btn_report = QPushButton("From inventory report…")
+        self._btn_report.setToolTip(
+            "Look for duplicates in the latest S3 Inventory report instead "
+            "of listing the bucket; whatever is deleted is checked live first")
+        self._btn_report.clicked.connect(lambda: self.scan_report())
 
         top = QHBoxLayout()
         top.addWidget(QLabel("Ignore files smaller than"))
         top.addWidget(self._min_size)
         top.addWidget(self._min_unit)
         top.addStretch(1)
+        top.addWidget(self._btn_report)
         top.addWidget(self._btn_scan)
 
         self._info = QLabel("Scan to look for duplicate objects.")
@@ -127,19 +141,42 @@ class DuplicateFinderDialog(DialogDismissMixin, QDialog):
 
         Returns the verdicts in the same order: "same" (a real duplicate),
         "different" (ruled out) or "unknown" (the backend cannot say without
-        the bytes). Run off the UI thread — it is one request per member.
+        the bytes). Run off the UI thread — it is one request per member,
+        CONFIRM_WORKERS of them at a time: no member's answer depends on
+        another's, and one after the other they are what made confirming a
+        few thousand candidates a matter of minutes.
         """
+        groups = list(groups or [])
+        if cancel_event is not None and cancel_event.is_set():
+            raise TransferCancelled("cancelled")
+        memberships = [list(group.get("members") or []) for group in groups]
+        # One slot per member, written only by the call that asked about it.
+        answers = [[("", "")] * len(members) for members in memberships]
+
+        def _fingerprint(slot):
+            index, position = slot
+            try:
+                answers[index][position] = model.object_fingerprint(
+                    memberships[index][position][0])
+            except Exception:
+                # Unreadable is "cannot say", for this member only.
+                answers[index][position] = ("", "")
+
+        try:
+            # A clone builds its client on first use; have that happen once
+            # here rather than once in every thread of the pool.
+            getattr(model, "client", None)
+        except Exception:
+            pass   # each member's own call reports it
+        run_parallel(
+            [(index, position)
+             for index, members in enumerate(memberships)
+             for position in range(len(members))],
+            _fingerprint, DuplicateFinderDialog.CONFIRM_WORKERS,
+            cancel_event=cancel_event)
+
         verdicts = []
-        for group in groups or []:
-            if cancel_event is not None and cancel_event.is_set():
-                raise TransferCancelled("cancelled")
-            fingerprints = []
-            members = list(group.get("members") or [])
-            for key, _modified in members:
-                try:
-                    fingerprints.append(model.object_fingerprint(key))
-                except Exception:
-                    fingerprints.append(("", ""))
+        for members, fingerprints in zip(memberships, answers):
             verdict = DataModel.compare_fingerprints(fingerprints)
             if verdict == "different" and len(members) > 2:
                 # "Different" only says the whole group is not one set of
@@ -238,9 +275,35 @@ class DuplicateFinderDialog(DialogDismissMixin, QDialog):
             value = 1
         return max(1, value)
 
-    def _scan(self):
+    def scan_report(self):
+        """Group the objects of the latest inventory report."""
+        if self._thread is not None:
+            return False
+        report = choose_inventory_report(
+            self, self._model, "" if self._scope.isChecked() else self._prefix,
+            fields=DUPLICATE_FIELDS)
+        if report is None:
+            return False
+        self._scan(report)
+        return True
+
+    @staticmethod
+    def groups_from_report(model, report, prefix, min_size, cancel=None):
+        """``(groups, {key: (size, etag)})`` for one report."""
+        rows = [(key, size, etag, modified)
+                for key, size, _storage, etag, modified in
+                model.inventory_scan(report, prefix, cancel_event=cancel)
+                if size >= min_size]
+        groups = find_duplicate_groups(rows, min_size=min_size)
+        grouped = {key for group in groups for key, _m in group["members"]}
+        return groups, {key: (size, etag) for key, size, etag, _m in rows
+                        if key in grouped}
+
+    def _scan(self, report=None):
         if self._thread is not None:
             return
+        self._report = report
+        self._reported = {}
         prefix = "" if self._scope.isChecked() else self._prefix
         min_size = self.min_size_bytes()
         clone = self._model.clone_for_worker()
@@ -248,13 +311,25 @@ class DuplicateFinderDialog(DialogDismissMixin, QDialog):
         self._cancel = cancel
         self._groups = []
         self._tree.clear()
-        self._info.setText("Scanning…")
+        self._info.setText("Reading the inventory report…" if report
+                           else "Scanning…")
         self._btn_scan.setEnabled(False)
         self._update_buttons()
 
+        stamp = getattr(self._mw, "prefix_scan_stamp", lambda: None)()
+
         def _run(_w):
-            rows = clone.list_object_digests(prefix, cancel_event=cancel)
-            return find_duplicate_groups(rows, min_size=min_size)
+            if report:
+                return self.groups_from_report(
+                    clone, report, prefix, min_size, cancel)
+            # Shared with Usage and the size explorer: after one of them on
+            # this prefix the first Scan costs no listing. A second Scan here
+            # is the same consumer asking again, which always reads the
+            # bucket.
+            rows = clone.list_object_digests(
+                prefix, cancel_event=cancel, shared_as="duplicates",
+                stamp=stamp)
+            return find_duplicate_groups(rows, min_size=min_size), {}
 
         self._thread = QThread(self)
         self._worker = FuncWorker(_run)
@@ -275,7 +350,7 @@ class DuplicateFinderDialog(DialogDismissMixin, QDialog):
             self._info.setText(f"Scan failed: {exc}")
             self._update_buttons()
             return
-        self._groups = result or []
+        self._groups, self._reported = result or ([], {})
         self._render()
 
     def _render(self):
@@ -317,6 +392,11 @@ class DuplicateFinderDialog(DialogDismissMixin, QDialog):
                 "reclaimable from confirmed matches. Nothing is selected until "
                 "you choose — review before deleting."
             )
+        if self._report:
+            self._info.setText(
+                f"From the inventory report of "
+                f"{self._model.report_age(self._report)}. "
+                f"{self._info.text()} Deleting checks each object live first.")
         self._update_buttons()
 
     def _on_item_changed(self, _item, _column):
@@ -375,6 +455,7 @@ class DuplicateFinderDialog(DialogDismissMixin, QDialog):
         self._btn_clear.setEnabled(has_groups and not busy)
         self._btn_confirm.setEnabled(
             bool(self.unconfirmed_groups()) and not busy)
+        self._btn_report.setEnabled(not busy)
         self._btn_delete.setEnabled(
             bool(self.selected_keys()) and not busy and writable)
 
@@ -382,10 +463,82 @@ class DuplicateFinderDialog(DialogDismissMixin, QDialog):
         keys = self.selected_keys()
         if not keys:
             return
+        if self._report:
+            self._recheck_selection(keys)
+            return
+        self._confirm_delete(keys)
+
+    def _recheck_selection(self, keys):
+        """
+        Look at the selected objects, and the copies being kept, as they are
+        now: the report is hours or days old, and a "duplicate" whose other
+        copy has since been deleted is the only one left.
+        """
+        if self._thread is not None:
+            return
+        chosen = set(keys)
+        groups = [group for group in self._groups
+                  if any(key in chosen for key, _m in group["members"])]
+        expected = {key: self._reported[key] for group in groups
+                    for key, _m in group["members"] if key in self._reported}
+        clone = self._model.clone_for_worker()
+        cancel = threading.Event()
+        self._cancel = cancel
+        self._info.setText(
+            f"Checking {len(expected)} object(s) against the bucket…")
+        self._thread = QThread(self)
+        self._worker = FuncWorker(
+            lambda _w: clone.recheck_objects(expected, cancel_event=cancel))
+        self._worker.moveToThread(self._thread)
+        self._thread.started.connect(self._worker.run)
+        self._worker.done.connect(
+            lambda states, exc: self._on_rechecked(keys, groups, states, exc))
+        self._worker.done.connect(self._thread.quit)
+        release_worker_on_finish(self._thread, self._worker)
+        self._thread.finished.connect(self._thread.deleteLater)
+        self._btn_scan.setEnabled(False)
+        # What was asked about must be what is deleted.
+        self._tree.setEnabled(False)
+        self._update_buttons()
+        self._thread.start()
+
+    def _on_rechecked(self, keys, groups, states, exc):
+        th, self._thread, self._worker = self._thread, None, None
+        self._cancel = None
+        join_qthread(th)
+        if self._dismissing:
+            return
+        self._btn_scan.setEnabled(True)
+        self._tree.setEnabled(True)
+        self._update_buttons()
+        if exc is not None:
+            self._info.setText(f"Nothing was deleted: {exc}")
+            return
+        safe, dropped = settle_stale_selection(groups, keys, states)
+        self._info.setText(
+            f"{len(safe)} of {len(keys)} selected object(s) are still what "
+            "the report said.")
+        note = ""
+        if dropped:
+            shown = "\n".join(f"  {key}: {why}" for key, why in dropped[:5])
+            more = len(dropped) - 5
+            note = (f"\n\n{len(dropped)} selected object(s) will be left "
+                    f"alone:\n{shown}"
+                    + (f"\n  … and {more} more" if more > 0 else ""))
+        if not safe:
+            QMessageBox.information(
+                self, "Delete duplicates",
+                "Nothing to delete: the bucket has changed since the "
+                f"report.{note}")
+            return
+        self._confirm_delete(safe, note)
+
+    def _confirm_delete(self, keys, note=""):
+        doomed = set(keys)
         total = 0
         for group in self._groups:
             for key, _m in group["members"]:
-                if key in keys:
+                if key in doomed:
                     total += group["size"]
         warning = ""
         if self._selection_would_empty_a_group():
@@ -396,7 +549,7 @@ class DuplicateFinderDialog(DialogDismissMixin, QDialog):
         if QMessageBox.question(
             self, "Delete duplicates",
             f"Permanently delete {len(keys)} object(s), freeing about "
-            f"{_human_bytes(total)}?{warning}",
+            f"{_human_bytes(total)}?{warning}{note}",
         ) != QMessageBox.StandardButton.Yes:
             return
         self.accept()

@@ -25,4 +25,9 @@ import sys
 # without a display.
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+# No thumbnail disk cache unless a test builds one in a directory of its own:
+# a tile left by one run would answer the next one's fetch, and the suite
+# must not write into the user's real cache.
+os.environ.setdefault("S3DUCK_THUMB_CACHE_DIR", "")
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

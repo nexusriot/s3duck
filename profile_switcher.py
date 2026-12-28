@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from typing import List, Optional
 
 from PyQt6.QtCore import QSettings
+from core.profile import EXTRA_FIELDS, extra_fields
 from settings_store import SettingsStore
 from PyQt6.QtWidgets import (
     QDialog, QListWidget, QPushButton, QHBoxLayout, QVBoxLayout,
@@ -34,6 +35,13 @@ class Profile:
     requester_pays: bool = False
     proxy_url: str = ""
     ca_bundle: str = ""
+    role_arn: str = ""
+    role_external_id: str = ""
+    role_session_name: str = ""
+    role_duration: str = ""
+    mfa_serial: str = ""
+    cdn_distribution: str = ""
+    cdn_path_map: str = ""
 
 
 def load_profiles(settings: QSettings) -> List[dict]:
@@ -61,6 +69,7 @@ def load_profiles(settings: QSettings) -> List[dict]:
                 "requester_pays": settings.value("requester_pays", "false"),
                 "proxy_url": settings.value("proxy_url", ""),
                 "ca_bundle": settings.value("ca_bundle", ""),
+                **{name: settings.value(name, "") for name in EXTRA_FIELDS},
             })
         settings.endArray()
     return items
@@ -90,6 +99,7 @@ def decrypt_profile(settings: QSettings, raw: dict) -> Profile:
         requester_pays=str_to_bool(raw.get("requester_pays", "false")),
         proxy_url=str(raw.get("proxy_url") or ""),
         ca_bundle=str(raw.get("ca_bundle") or ""),
+        **extra_fields(raw),
     )
 
 

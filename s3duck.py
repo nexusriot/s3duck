@@ -4,8 +4,8 @@ import sys
 import json
 import os
 import pathlib
+import threading
 import time
-import urllib3
 from copy import deepcopy
 from PyQt6.QtGui import QIcon, QColor, QFont, QFontMetrics, QAction
 from PyQt6 import QtCore
@@ -28,16 +28,15 @@ from PyQt6.QtWidgets import (
     QStyleOptionViewItem,
 )
 
-from model import Model as DataModel
 from settings import SettingsWindow
-from main_window import MainWindow
-from core.profile import ProfileSettings
+from ui.dialogs.mfa import unlock_session
+from core.profile import EXTRA_FIELDS, ProfileSettings, extra_fields
 from utils import (
     str_to_bool, center_on_screen, export_profile_bundle,
     import_profile_bundle, BundleError, Crypto, CredentialError,
     require_crypto, decrypt_optional, run_with_progress,
     normalize_accent, themed_icon, expiry_state, load_aws_profiles,
-    run_credential_process, CredentialStore, CREDENTIAL_STORE_LOCAL,
+    run_credential_process, credential_mint, CredentialStore, CREDENTIAL_STORE_LOCAL,
     CREDENTIAL_STORE_KEYRING, CREDENTIAL_STORE_PASSPHRASE, keyring_available,
     InstanceServer, send_to_running_instance, restrict_config_dir,
 )
@@ -45,7 +44,83 @@ from core.profile import safe_profile_name
 from theme import apply_theme
 from settings_store import SettingsStore
 
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+# Deferred imports.
+#
+# The launcher is a list of profiles; it needs neither the SDK nor the main
+# window to draw itself. Importing them at the top put boto3 (and botocore and
+# urllib3 behind it) and the whole of main_window in front of the first paint
+# -- most of a second-long start. They are loaded when first used instead,
+# and warmed up in the background as soon as the launcher is on screen
+# (warm_up_imports), so opening a profile does not pay for them either.
+#
+# ``s3duck.DataModel`` and ``s3duck.MainWindow`` still resolve from outside
+# (module __getattr__ below); code in this file asks _deferred() by name.
+# The imports are spelled out rather than done by name so a frozen build's
+# analysis still finds the modules.
+
+_DEFERRED_NAMES = ("DataModel", "MainWindow")
+_SDK_READY = threading.Event()
+
+
+def _prepare_sdk():
+    """What used to run at import: once, before any request can be made."""
+    if _SDK_READY.is_set():
+        return
+    import urllib3
+    # A profile with certificate checks turned off would otherwise print a
+    # warning for every single request.
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+    _SDK_READY.set()
+
+
+def _deferred(name):
+    """``DataModel`` or ``MainWindow``, imported on first use."""
+    value = globals().get(name)
+    if value is None:
+        _prepare_sdk()
+        if name == "DataModel":
+            from model import Model as value
+        elif name == "MainWindow":
+            from main_window import MainWindow as value
+        else:
+            raise AttributeError(name)
+        # setdefault: a test (or the warm-up) that put one there first wins.
+        value = globals().setdefault(name, value)
+    return value
+
+
+def __getattr__(name):
+    if name in _DEFERRED_NAMES:
+        return _deferred(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _import_sdk_in_background():
+    """
+    Thread body: import the SDK and the model. Neither touches Qt, so this
+    is safe off the GUI thread; main_window defines widgets and is left to
+    the GUI thread. A GUI-thread import that arrives first simply waits on
+    Python's import lock for this one, so nothing is ever half-imported.
+    """
+    try:
+        _prepare_sdk()
+        import model  # noqa: F401  (imports boto3 and botocore)
+    except Exception:
+        # Reported where it matters: the same import, on first real use.
+        pass
+
+
+_WARM_UP = {"thread": None}
+
+
+def warm_up_imports():
+    """Start importing the SDK off the GUI thread; idempotent."""
+    if _WARM_UP["thread"] is None:
+        thread = threading.Thread(target=_import_sdk_in_background,
+                                  name="s3duck-import-warmup", daemon=True)
+        _WARM_UP["thread"] = thread
+        thread.start()
+    return _WARM_UP["thread"]
 
 
 def load_profile_secrets(key, item) -> tuple:
@@ -353,6 +428,7 @@ class SettingsItem:
         requester_pays="false",
         proxy_url="",
         ca_bundle="",
+        **extra,
     ):
         self.name = name
         self.url = url
@@ -376,6 +452,9 @@ class SettingsItem:
         # bundle that makes a private certificate trustworthy.
         self.proxy_url = proxy_url
         self.ca_bundle = ca_bundle
+        # core.profile.EXTRA_FIELDS: the assumed role, the CDN in front.
+        for field, value in extra_fields(extra).items():
+            setattr(self, field, value)
         # The last connect attempt from this machine; kept in its own
         # settings key, not in the profile array, so it never travels in an
         # export.
@@ -488,6 +567,9 @@ class Profiles(QDialog):
         self.instance_server.start()
 
         self.show()
+        # Queued, so it runs once the launcher has painted: see the note on
+        # deferred imports at the top of this file.
+        QtCore.QTimer.singleShot(0, warm_up_imports)
         if self.startup.get("location"):
             QtCore.QTimer.singleShot(0, self._open_startup_location)
 
@@ -814,6 +896,17 @@ class Profiles(QDialog):
             "expires": entry.get("expires", ""),
         })
 
+    def _start_session(self, item, model) -> bool:
+        """
+        Give *model* the profile's renewable credentials or assumed role.
+
+        False when the profile needs a one-time code and none was given. A
+        role that needs none is assumed by the first request.
+        """
+        model.use_profile_credentials(item, credential_mint(
+            item.credential_process, item.aws_profile))
+        return unlock_session(self, model)
+
     def refresh_credentials(self, item=None, quiet=False):
         """
         Replace a profile's temporary credentials with fresh ones.
@@ -852,7 +945,7 @@ class Profiles(QDialog):
         if secrets is None:
             return
         acc_key, secret_key, session_token = secrets
-        dm = DataModel(
+        dm = _deferred("DataModel")(
             item.url,
             item.region,
             acc_key,
@@ -866,6 +959,8 @@ class Profiles(QDialog):
             proxy_url=item.proxy_url,
             ca_bundle=item.ca_bundle,
         )
+        if not self._start_session(item, dm):
+            return
         # Same reasoning as onStart: this reaches the network (and may create
         # and delete a probe key), so it cannot run on the GUI thread.
         result, exc = run_with_progress(
@@ -1026,6 +1121,8 @@ class Profiles(QDialog):
                         self.settings.value("requester_pays", "false"),
                         self.settings.value("proxy_url", ""),
                         self.settings.value("ca_bundle", ""),
+                        **{field: self.settings.value(field, "")
+                           for field in EXTRA_FIELDS},
                     )
                 )
             self.settings.endArray()
@@ -1067,7 +1164,7 @@ class Profiles(QDialog):
         read_only = str_to_bool(item.read_only)
 
         # Build DataModel with NO bucket initially.
-        dm = DataModel(
+        dm = _deferred("DataModel")(
             item.url,
             item.region,
             acc_key,
@@ -1087,6 +1184,11 @@ class Profiles(QDialog):
         tls_problem = dm.check_tls_settings()
         if tls_problem:
             QMessageBox.warning(self, "Profile", tls_problem)
+
+        # The window builds its own model of the profile and finds the session
+        # started here, because this one is still alive then.
+        if not self._start_session(item, dm):
+            return
 
         # Sanity check creds: try to list buckets. Off the GUI thread, because
         # an unreachable endpoint blocks for the full botocore connect timeout
@@ -1124,6 +1226,7 @@ class Profiles(QDialog):
                 credential_process=item.credential_process,
                 read_only=read_only,
                 requester_pays=str_to_bool(item.requester_pays),
+                **extra_fields(item),
             )
             with SettingsStore(self.settings).group():
                 self.settings.setValue("last_profile", item.name)
@@ -1137,13 +1240,12 @@ class Profiles(QDialog):
             pending = getattr(self, "pending_location", "")
             if pending:
                 self.pending_location = ""
-                bucket, prefix = MainWindow._parse_s3_location(pending, "")
+                bucket, prefix = _deferred("MainWindow")._parse_s3_location(pending, "")
                 if bucket:
                     start_location = (bucket, prefix)
-            self.main_window = MainWindow(current_dir=self.current_dir,
-                                          qsettings=self.settings,
-                                          profile=profile,
-                                          start_location=start_location)
+            self.main_window = _deferred("MainWindow")(
+                current_dir=self.current_dir, qsettings=self.settings,
+                profile=profile, start_location=start_location)
             self.main_window.show()
             self.hide()
         else:
@@ -1208,6 +1310,7 @@ class Profiles(QDialog):
                 "requester_pays": str(item.requester_pays or "false"),
                 "proxy_url": str(item.proxy_url or ""),
                 "ca_bundle": str(item.ca_bundle or ""),
+                **extra_fields(item),
             })
         try:
             blob = export_profile_bundle(payload, passphrase)
@@ -1286,6 +1389,7 @@ class Profiles(QDialog):
                     str(entry.get("requester_pays", "false")).lower(),
                     str(entry.get("proxy_url") or ""),
                     str(entry.get("ca_bundle") or ""),
+                    **extra_fields(entry),
                 )
             )
             added += 1
@@ -1349,6 +1453,8 @@ class Profiles(QDialog):
                 self.settings.setValue("requester_pays", item.requester_pays)
                 self.settings.setValue("proxy_url", item.proxy_url)
                 self.settings.setValue("ca_bundle", item.ca_bundle)
+                for field, text in extra_fields(item).items():
+                    self.settings.setValue(field, text)
             self.settings.endArray()
 
     # The filter appears once the list stops fitting on one screen.
@@ -1405,6 +1511,7 @@ class Profiles(QDialog):
                 requester_pays,
                 proxy_url,
                 ca_bundle,
+                *extra,
             ) = value
             enc_access_key = crypto.encrypt(access_key)
             enc_secret_key = crypto.encrypt(secret_key)
@@ -1429,6 +1536,7 @@ class Profiles(QDialog):
                     str(bool(requester_pays)).lower(),
                     proxy_url,
                     ca_bundle,
+                    **dict(zip(EXTRA_FIELDS, extra)),
                 )
             )
             self.save_settings()
@@ -1466,6 +1574,7 @@ class Profiles(QDialog):
             item.requester_pays,
             item.proxy_url,
             item.ca_bundle,
+            *extra_fields(item).values(),
         )
         settings = SettingsWindow(
             self, settings=settings,
@@ -1492,6 +1601,7 @@ class Profiles(QDialog):
                 requester_pays,
                 proxy_url,
                 ca_bundle,
+                *extra,
             ) = value
             enc_access_key = crypto.encrypt(access_key)
             enc_secret_key = crypto.encrypt(secret_key)
@@ -1517,6 +1627,7 @@ class Profiles(QDialog):
                 str(bool(requester_pays)).lower(),
                 proxy_url,
                 ca_bundle,
+                **dict(zip(EXTRA_FIELDS, extra)),
             )
             self.items[elem].probe = self._load_json(
                 "profile_probes").get(name)

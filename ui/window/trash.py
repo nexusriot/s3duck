@@ -99,10 +99,12 @@ class TrashMixin:
             self.statusBar().showMessage("Profile is read-only", 2000)
             return False
         clone = self.data_model.clone_for_worker()
+        listed = []
 
         def _scan(_w):
             count = total = 0
             for key, size in clone.get_keys(TRASH_PREFIX):
+                listed.append((key, size))
                 if key and not key.endswith("/"):
                     count += 1
                     total += int(size or 0)
@@ -124,5 +126,14 @@ class TrashMixin:
                 f"from {self.data_model.bucket}/{TRASH_PREFIX}?\n\n"
                 "This cannot be undone.") != QMessageBox.StandardButton.Yes:
             return False
-        self.assign_thread_operation("delete", [TRASH_PREFIX])
+        if listed:
+            # Measuring the trash listed every key the delete is about to
+            # remove; the job takes that listing instead of walking the
+            # prefix a second time. Still one row naming the prefix, so a
+            # retry or a restored job (which has no listing) empties whatever
+            # is there by then.
+            self.assign_thread_operation(
+                "delete", [TRASH_PREFIX], prelisted={0: listed})
+        else:
+            self.assign_thread_operation("delete", [TRASH_PREFIX])
         return True

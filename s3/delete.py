@@ -2,7 +2,9 @@
 """
 
 import botocore.exceptions
+from core.bucket_names import ACCESS_POINT, ALIAS
 from core.errors import TransferCancelled
+from s3.common import run_parallel
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 
@@ -52,6 +54,11 @@ class DeleteMixin:
         bucket_name = (bucket_name or "").strip()
         if not bucket_name:
             raise ValueError("bucket_name is empty")
+        if self.location_kind(bucket_name) in (ACCESS_POINT, ALIAS):
+            # Found out only after the bucket behind it had been emptied.
+            raise ValueError(
+                "An access point is not a bucket and cannot be deleted here; "
+                "open the bucket itself to delete it.")
 
         # Use a client that can actually access this bucket (endpoint/style probing)
         bucket_client, _endpoint, _region, _use_path = self._try_bind_bucket(bucket_name)
@@ -155,45 +162,69 @@ class DeleteMixin:
                 log_fn(f"{bucket_name}: deleted {deleted} object(s)")
             self.raise_on_delete_errors(resp, log_fn=log_fn)
 
-        # List everything
-        for page in paginator.paginate(Bucket=bucket_name, Prefix=""):
-            _check_cancel()
-            for obj in (page.get("Contents", []) or []):
-                k = obj.get("Key")
-                if not k:
-                    continue
-                pending.append({"Key": k})
-                if len(pending) >= int(batch_size or 1000):
-                    flush()
-
-        flush()
-
-        # Second pass: purge any remaining noncurrent versions and delete
-        # markers. On a versioning-enabled bucket these survive the pass above
-        # and AWS refuses DeleteBucket until they are gone. Backends that do
-        # not implement the versions API (some S3-compatible stores) simply
-        # report NotImplemented, which we ignore.
-        try:
-            vpaginator = bucket_client.get_paginator("list_object_versions")
-            for page in vpaginator.paginate(Bucket=bucket_name):
+        def _plain_pass():
+            for page in paginator.paginate(Bucket=bucket_name, Prefix=""):
                 _check_cancel()
-                for v in (page.get("Versions", []) or []):
-                    if not v.get("Key") or not v.get("VersionId"):
+                for obj in (page.get("Contents", []) or []):
+                    k = obj.get("Key")
+                    if not k:
                         continue
-                    pending.append({"Key": v["Key"], "VersionId": v["VersionId"]})
-                    if len(pending) >= int(batch_size or 1000):
-                        flush()
-                for dm in (page.get("DeleteMarkers", []) or []):
-                    if not dm.get("Key") or not dm.get("VersionId"):
-                        continue
-                    pending.append({"Key": dm["Key"], "VersionId": dm["VersionId"]})
+                    pending.append({"Key": k})
                     if len(pending) >= int(batch_size or 1000):
                         flush()
             flush()
-        except botocore.exceptions.ClientError as exc:
-            code = exc.response.get("Error", {}).get("Code", "")
-            if code not in ("NotImplemented", "NoSuchBucket"):
-                raise
+
+        def _versions_pass():
+            # Every version and delete marker, by id. Backends that do not
+            # implement the versions API (some S3-compatible stores) simply
+            # report NotImplemented, which we ignore.
+            try:
+                vpaginator = bucket_client.get_paginator("list_object_versions")
+                for page in vpaginator.paginate(Bucket=bucket_name):
+                    _check_cancel()
+                    for v in (page.get("Versions", []) or []):
+                        if not v.get("Key") or not v.get("VersionId"):
+                            continue
+                        pending.append({"Key": v["Key"], "VersionId": v["VersionId"]})
+                        if len(pending) >= int(batch_size or 1000):
+                            flush()
+                    for dm in (page.get("DeleteMarkers", []) or []):
+                        if not dm.get("Key") or not dm.get("VersionId"):
+                            continue
+                        pending.append({"Key": dm["Key"], "VersionId": dm["VersionId"]})
+                        if len(pending) >= int(batch_size or 1000):
+                            flush()
+                flush()
+            except botocore.exceptions.ClientError as exc:
+                code = exc.response.get("Error", {}).get("Code", "")
+                if code not in ("NotImplemented", "NoSuchBucket"):
+                    raise
+
+        # On a bucket with versioning, deleting by key first writes a delete
+        # marker per object, and the versions pass then has to remove every
+        # version AND every one of those markers: twice the listings and
+        # twice the deletes. Going by version id first leaves nothing for
+        # the plain pass but one listing that comes back empty.
+        #
+        # Only where versioning is known to be on (or suspended): how a
+        # backend treats a "null" version id on a bucket that never had
+        # versioning is not something to find out while emptying one, so
+        # there the order stays as it always was.
+        try:
+            status = (bucket_client.get_bucket_versioning(
+                Bucket=bucket_name) or {}).get("Status") or ""
+        except Exception:
+            status = ""
+        _check_cancel()
+        if status in ("Enabled", "Suspended"):
+            _versions_pass()
+            _plain_pass()
+        else:
+            _plain_pass()
+            # A bucket whose versioning status could not be read may still
+            # hold noncurrent versions and markers, and AWS refuses
+            # DeleteBucket until they are gone.
+            _versions_pass()
 
         # In-flight multipart uploads hold parts that ListObjectsV2 never
         # reports, and S3 refuses DeleteBucket while they exist.
@@ -257,6 +288,27 @@ class DeleteMixin:
             self.rebind_bucket(log_fn=log_fn)
             self.client.delete_object(Bucket=self.bucket, Key=key)
 
+    def _multi_delete_unsupported(self, remember=False) -> bool:
+        """
+        Whether this endpoint is known to have no DeleteObjects.
+
+        Kept in the cache every clone shares, per endpoint, so the answer one
+        job found is the answer for the rest of the session.
+        """
+        cache = getattr(self, "account_cache", None)
+        if cache is None:
+            cache = self.account_cache = {}
+        slot = ("no-multi-delete", getattr(self, "profile_endpoint_url", ""))
+        if remember:
+            cache[slot] = True
+        return bool(cache.get(slot))
+
+    def _delete_singly(self, keys, log_fn=None):
+        """One DeleteObject per key, several at a time."""
+        run_parallel(list(keys),
+                     lambda k: self._delete_one(k, log_fn=log_fn),
+                     getattr(self, "parallel_files", 1))
+
     def _delete_batch(self, keys, log_fn=None):
         """
         Remove up to DELETE_BATCH_SIZE keys in one DeleteObjects call, falling
@@ -277,6 +329,11 @@ class DeleteMixin:
             keys = [k for k in keys if _xml_safe(k)]
             if not keys:
                 return
+        if self._multi_delete_unsupported():
+            # Already refused once on this endpoint: being refused again
+            # first, for every batch of a thousand, bought nothing.
+            self._delete_singly(keys, log_fn=log_fn)
+            return
         payload = {"Objects": [{"Key": k} for k in keys], "Quiet": True}
 
         def _do():
@@ -292,8 +349,8 @@ class DeleteMixin:
             if code in self.MULTI_DELETE_UNSUPPORTED_CODES:
                 if log_fn:
                     log_fn("Batch delete unsupported here; deleting one by one")
-                for k in keys:
-                    self._delete_one(k, log_fn=log_fn)
+                self._multi_delete_unsupported(remember=True)
+                self._delete_singly(keys, log_fn=log_fn)
                 return
             if not self._is_region_error(exc):
                 raise

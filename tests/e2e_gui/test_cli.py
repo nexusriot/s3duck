@@ -10,6 +10,7 @@ import io
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import s3duck_cli
 from tests.e2e.harness import ServerCase, _env, endpoint
@@ -99,6 +100,103 @@ class CommandLineTests(ServerCase):
                                    os.path.join(self.tmp.name, "x.txt"))
         self.assertEqual(code, 1)
         self.assertTrue(err)
+
+    def test_cp_and_sync_between_two_prefixes_are_server_side(self):
+        self.put("s2s/src/a.txt", b"alpha")
+        self.put("s2s/src/deep/b.txt", b"beta")
+        self.put("s2s/dst/extra.txt", b"x")
+        here = f"s3://{self.bucket}/s2s"
+        code, _out, err = self.cli("cp", "-r", f"{here}/src/", f"{here}/cp/")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.keys("s2s/cp/"),
+                         ["s2s/cp/a.txt", "s2s/cp/deep/b.txt"])
+        code, _out, err = self.cli("sync", "--delete", "--force",
+                                   f"{here}/src/", f"{here}/dst/")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.keys("s2s/dst/"),
+                         ["s2s/dst/a.txt", "s2s/dst/deep/b.txt"])
+        self.assertEqual(self.body("s2s/dst/deep/b.txt"), b"beta")
+        code, out, err = self.cli("sync", f"{here}/src/", f"{here}/dst/")
+        self.assertEqual(code, 0, err)
+        self.assertIn("0 change(s)", out, "an unchanged prefix was copied again")
+
+    def test_wildcard_and_include_pick_the_files(self):
+        for key in ("wild/a.gz", "wild/b.txt", "wild/deep/c.gz"):
+            self.put(key, b"z")
+        dst = os.path.join(self.tmp.name, "wild")
+        code, _out, err = self.cli("cp", f"s3://{self.bucket}/wild/*.gz", dst)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(os.path.exists(os.path.join(dst, "a.gz")))
+        self.assertTrue(os.path.exists(os.path.join(dst, "deep", "c.gz")))
+        self.assertFalse(os.path.exists(os.path.join(dst, "b.txt")))
+        only = os.path.join(self.tmp.name, "only")
+        code, _out, err = self.cli(
+            "cp", "-r", "--exclude", "*", "--include", "*.txt",
+            f"s3://{self.bucket}/wild/", only)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(os.listdir(only), ["b.txt"])
+
+    def test_mv_up_and_between_keys(self):
+        path = os.path.join(self.tmp.name, "move.txt")
+        with open(path, "wb") as handle:
+            handle.write(b"moved")
+        code, _out, err = self.cli("mv", path, f"s3://{self.bucket}/mv/")
+        self.assertEqual(code, 0, err)
+        self.assertFalse(os.path.exists(path))
+        code, _out, err = self.cli("mv", f"s3://{self.bucket}/mv/move.txt",
+                                   f"s3://{self.bucket}/mv/renamed.txt")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.keys("mv/"), ["mv/renamed.txt"])
+        self.assertEqual(self.body("mv/renamed.txt"), b"moved")
+
+    def test_rm_dry_run_then_force(self):
+        for key in ("rm/a.txt", "rm/deep/b.txt", "rm/"):
+            self.put(key, b"" if key.endswith("/") else b"r")
+        code, out, err = self.cli("rm", "-r", "--dry-run",
+                                  f"s3://{self.bucket}/rm/")
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"delete\ts3://{self.bucket}/rm/deep/b.txt", out)
+        self.assertEqual(len(self.keys("rm/")), 3)
+        # With no terminal to ask on, it must refuse without --force.
+        with patch.object(s3duck_cli.sys, "stdin", io.StringIO("")):
+            code, _out, err = self.cli("rm", "-r", f"s3://{self.bucket}/rm/")
+        self.assertEqual(code, 1)
+        self.assertEqual(len(self.keys("rm/")), 3)
+        code, _out, err = self.cli("rm", "-r", "--force",
+                                   f"s3://{self.bucket}/rm/")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.keys("rm/"), [])
+
+    def test_du_and_presign(self):
+        self.put("du/a.bin", b"a" * 1000)
+        self.put("du/x/b.bin", b"b" * 24)
+        code, out, err = self.cli("du", "--bytes", "--breakdown",
+                                  f"s3://{self.bucket}/du/")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.splitlines()[-1].split()[:2], ["1024", "2"])
+        self.assertIn(f"s3://{self.bucket}/du/x/", out)
+        code, out, err = self.cli("presign", "--expires", "5m",
+                                  f"s3://{self.bucket}/du/a.bin")
+        self.assertEqual(code, 0, err)
+        self.assertIn("du/a.bin", out)
+        self.assertIn("X-Amz-Expires=300", out)
+
+    def test_sync_checksum_ignores_a_touched_file_and_sees_a_changed_one(self):
+        src = os.path.join(self.tmp.name, "sum")
+        self._tree(src, {"same.txt": b"same", "edit.txt": b"aaaa"})
+        self.assertEqual(self.cli("sync", src, f"s3://{self.bucket}/sum/")[0], 0)
+        # Touched, bytes unchanged: newer by time, equal by content.
+        os.utime(os.path.join(src, "same.txt"), None)
+        # Rewritten at the same size and given an OLD time: equal by time.
+        edited = os.path.join(src, "edit.txt")
+        with open(edited, "wb") as handle:
+            handle.write(b"bbbb")
+        os.utime(edited, (1, 1))
+        code, out, err = self.cli("sync", "--checksum", "--dry-run", src,
+                                  f"s3://{self.bucket}/sum/")
+        self.assertEqual(code, 0, err)
+        self.assertIn("upload\tedit.txt", out)
+        self.assertNotIn("same.txt", out)
 
     @unittest.skipIf(os.name == "nt", "POSIX symlinks")
     def test_sync_delete_keeps_what_a_dangling_link_points_at(self):

@@ -1,6 +1,7 @@
 """Putting bytes in: multipart, resume, and the rules that shape a PUT.
 """
 
+import botocore.client
 import botocore.exceptions
 import fnmatch
 import hashlib
@@ -11,10 +12,20 @@ import threading
 from core.errors import ObjectExists, TransferCancelled, is_transient_error
 from s3.common import (
     BUILTIN_CONTENT_TYPES, CHECKSUM_ALGORITHMS, FULL_OBJECT_CHECKSUMS,
-    _BotoProgressAdapter, _ProgressReader, client_accepts,
+    _BotoProgressAdapter, _FileWindow, _ProgressReader, client_accepts,
     drop_unsendable_checksum_args, run_parallel,
 )
 from urllib.parse import quote, urlencode
+
+
+class _PartSize:
+    """Stands where a part's bytes used to be held, for its length alone."""
+
+    def __init__(self, length):
+        self._length = int(length)
+
+    def __len__(self):
+        return self._length
 
 
 class _UploadSourceChanged(IOError):
@@ -187,6 +198,18 @@ class UploadMixin:
             if rule.get("tags"):
                 # S3 wants the tag set as a url-encoded query string here.
                 args["Tagging"] = urlencode(sorted(rule["tags"].items()))
+        if getattr(self, "store_mtime_metadata", False) and local_file:
+            # The key rclone and s5cmd read: seconds since the epoch. The
+            # object's own LastModified is the upload time, which says
+            # nothing about how old the file is.
+            try:
+                stamp = os.stat(local_file).st_mtime
+            except OSError:
+                stamp = None
+            if stamp is not None:
+                metadata = dict(args.get("Metadata") or {})
+                metadata.setdefault("mtime", f"{stamp:.9f}".rstrip("0").rstrip("."))
+                args["Metadata"] = metadata
         return drop_unsendable_checksum_args(self.client, args)
 
     def _resume_paths(self, out_path):
@@ -452,20 +475,31 @@ class UploadMixin:
             length = min(chunk, int(size) - start)
             with open(local_file, "rb") as handle:
                 _check_source(handle)
-                handle.seek(start)
-                body = handle.read(length)
+                # Streamed from the file, not read into memory first; paced
+                # as it is read, so the shared ceiling throttles the bytes
+                # on their way out rather than after they have gone.
+                streamed = isinstance(self.client, botocore.client.BaseClient)
+                if streamed:
+                    body = _FileWindow(handle, start, length,
+                                       cancel_event=cancel_event,
+                                       limiter=self.rate_limiter)
+                else:
+                    # A stand-in client is handed the bytes themselves.
+                    handle.seek(start)
+                    body = handle.read(length)
+                    if self.rate_limiter is not None:
+                        self.rate_limiter.consume(len(body))
+                params = dict(Bucket=self.bucket, Key=key, UploadId=upload_id,
+                              PartNumber=number, Body=body)
+                if algorithm:
+                    params["ChecksumAlgorithm"] = algorithm
+                resp = self.client.upload_part(**params)
                 _check_source(handle)
-            if len(body) != length:
-                raise _UploadSourceChanged("Upload source changed during the transfer; retry it")
-            # Paced before the request so the shared ceiling actually throttles
-            # rather than being charged after the bytes are already gone.
-            if self.rate_limiter is not None:
-                self.rate_limiter.consume(len(body))
-            params = dict(Bucket=self.bucket, Key=key, UploadId=upload_id,
-                          PartNumber=number, Body=body)
-            if algorithm:
-                params["ChecksumAlgorithm"] = algorithm
-            resp = self.client.upload_part(**params)
+                sent_now = body.delivered if streamed else len(body)
+                if sent_now != length:
+                    # The file ended before the part did.
+                    raise _UploadSourceChanged("Upload source changed during the transfer; retry it")
+            body = _PartSize(length)
             entry = {"PartNumber": number, "ETag": resp.get("ETag")}
             for field, value in (resp or {}).items():
                 if field.startswith("Checksum"):
@@ -836,7 +870,12 @@ class UploadMixin:
                 params["ContentType"] = guessed
 
         def _put(conditional):
-            kwargs = dict(Bucket=self.bucket, Key=key, Body=data, **params)
+            kwargs = dict(Bucket=self.bucket, Key=key, **params)
+            if data:
+                # Left out when empty, as for a folder object: MinIO answers
+                # an explicit empty body and then sits on the connection, so
+                # the next write to reuse it waited thirty seconds.
+                kwargs["Body"] = data
             if conditional and expected:
                 kwargs["IfMatch"] = expected
             return self.client.put_object(**kwargs)

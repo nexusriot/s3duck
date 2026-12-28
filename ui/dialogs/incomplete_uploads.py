@@ -31,7 +31,14 @@ class IncompleteUploadsDialog(DialogDismissMixin, QDialog):
         self._mw = main_window
         self._model = model
         self._prefix = prefix or ""
+        # The rows on screen, and everything the last scan found. The scan's
+        # scope is kept with it: ticking the prefix box narrows what is
+        # already held, and aborting takes rows out of it, so neither needs
+        # the uploads listed and sized again.
         self._uploads = []
+        self._held = []
+        self._held_prefix = None
+        self._scan_prefix = ""
         self._thread = None
         self._worker = None
         self._cancel = None
@@ -47,7 +54,7 @@ class IncompleteUploadsDialog(DialogDismissMixin, QDialog):
         )
         self._scope.setChecked(bool(self._prefix))
         self._scope.setEnabled(bool(self._prefix))
-        self._scope.toggled.connect(self._reload)
+        self._scope.toggled.connect(self._scope_changed)
 
         self._table = QTableWidget(0, 5)
         self._table.setHorizontalHeaderLabels(
@@ -130,14 +137,32 @@ class IncompleteUploadsDialog(DialogDismissMixin, QDialog):
         else:
             self._update_buttons()
 
+    def _wanted_prefix(self) -> str:
+        return self._prefix if self._scope.isChecked() else ""
+
+    def _scope_changed(self, _checked=False):
+        """Show the other scope from what is held, scanning only when the
+        last scan did not cover it."""
+        if self._thread is not None:
+            return
+        if self._held_prefix is None or \
+                not self._wanted_prefix().startswith(self._held_prefix):
+            # Widening past what was scanned: those uploads were never sized.
+            self._reload()
+            return
+        self._render()
+
     def _reload(self):
         if self._thread is not None:
             return
         self._info.setText("Scanning for incomplete uploads…")
         self._table.setRowCount(0)
         self._uploads = []
+        self._held = []
+        self._held_prefix = None
         self._busy(True)
-        prefix = self._prefix if self._scope.isChecked() else ""
+        prefix = self._wanted_prefix()
+        self._scan_prefix = prefix
         clone = self._model.clone_for_worker()
         cancel = threading.Event()
         self._cancel = cancel
@@ -185,8 +210,17 @@ class IncompleteUploadsDialog(DialogDismissMixin, QDialog):
             uploads, records, self._rules = result or [], [], None
         self._rule_days = ("?" if self._rules is None
                            else abort_rule_days(self._rules))
-        self._uploads = classify_incomplete_uploads(
+        self._held = classify_incomplete_uploads(
             uploads, records, self._model.bucket)
+        self._held_prefix = self._scan_prefix
+        self._render()
+
+    def _render(self):
+        """Draw the held uploads that fall under the chosen scope."""
+        wanted = self._wanted_prefix()
+        self._uploads = [u for u in self._held
+                         if str(u.get("key") or "").startswith(wanted)]
+        self._table.setRowCount(0)
         self._busy(False)
         wasted = sum(int(u["size"] or 0) for u in self._uploads)
         for u in self._uploads:
@@ -373,6 +407,7 @@ class IncompleteUploadsDialog(DialogDismissMixin, QDialog):
 
         def _run(_w):
             failures = []
+            aborted = []
             for key, upload_id, record in targets:
                 if cancel.is_set():
                     break
@@ -381,6 +416,7 @@ class IncompleteUploadsDialog(DialogDismissMixin, QDialog):
                 except Exception as exc:
                     failures.append(f"{key}: {exc}")
                     continue
+                aborted.append((key, upload_id))
                 if record:
                     # The resume record would only point a retry at a dead
                     # upload id.
@@ -388,7 +424,7 @@ class IncompleteUploadsDialog(DialogDismissMixin, QDialog):
                         os.remove(record)
                     except OSError:
                         pass
-            return failures
+            return {"failures": failures, "aborted": aborted}
 
         self._run(_run, self._on_aborted)
 
@@ -397,8 +433,12 @@ class IncompleteUploadsDialog(DialogDismissMixin, QDialog):
         self._busy(False)
         if exc is not None:
             QMessageBox.warning(self, "Abort uploads", f"Failed:\n{exc}")
+            # Which aborts went through is not known, so look again.
+            self._reload()
+            return
         else:
-            failures = result or []
+            result = dict(result or {})
+            failures = result.get("failures") or []
             self._mw.log(
                 f"aborted incomplete uploads ({len(failures)} failure(s))"
             )
@@ -408,4 +448,10 @@ class IncompleteUploadsDialog(DialogDismissMixin, QDialog):
                     "Some uploads could not be aborted:\n\n"
                     + "\n".join(failures[:20]),
                 )
-        self._reload()
+        # The uploads that were aborted are gone and nothing else changed:
+        # take those rows out rather than listing and sizing the rest again.
+        # One that failed, or was not reached before a cancel, stays.
+        gone = {tuple(pair) for pair in result.get("aborted") or []}
+        self._held = [u for u in self._held
+                      if (u.get("key"), u.get("upload_id")) not in gone]
+        self._render()

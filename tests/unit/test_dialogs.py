@@ -14,6 +14,7 @@ import types
 import ui.dialogs.bucket_settings as bucket_settings_module
 import ui.dialogs.compare as compare_module
 import ui.dialogs.copy_move as copy_move_module
+import ui.dialogs.preview as preview_module
 import ui.dialogs.search as search_dialog_module
 import unittest
 import utils
@@ -36,8 +37,8 @@ from tests.support import (
     FakeS3Client, PROJECT_ROOT, _FakeCompareModel, _FakeDuplicateModel,
     _FakeMainWindow,
     _FakePresignModel, _FakePropsModel, _FakeSyncModel, _FakeUploadsModel,
-    _FakeVersionsModel, _StubModel, _dt, _ensure_qapp, make_main_window,
-    make_model, read_app_sources,
+    _FakeVersionsModel, _StubModel, _dt, _ensure_qapp, _pump,
+    make_main_window, make_model, read_app_sources,
 )
 from unittest.mock import MagicMock, Mock, patch
 from ui.dialogs.duplicates import DuplicateFinderDialog
@@ -343,6 +344,11 @@ class PropertiesWindowTests(unittest.TestCase):
     def _dlg(self, model, key):
         dlg = PropertiesWindow(None, settings=(model, key))
         self.addCleanup(dlg.close)
+        # The HEAD is made off the GUI thread now; the rows it fills are
+        # there once it has landed.
+        deadline = time.monotonic() + 5.0
+        while dlg._head_thread is not None and time.monotonic() < deadline:
+            self._app.processEvents()
         return dlg
 
     def test_file_size_comes_from_head_without_a_listing(self):
@@ -403,8 +409,12 @@ class PropertiesWindowTests(unittest.TestCase):
             head={"ContentLength": 1, "ETag": '"a"'},
             lock={"supported": True, "mode": "GOVERNANCE",
                   "retain_until": "2027-01-01", "legal_hold": "ON"})
-        dlg = self._dlg(model, "a/f.txt")
+        dlg = PropertiesWindow(None, settings=(model, "a/f.txt"))
+        self.addCleanup(dlg.close)
         self.assertEqual(dlg.objectLock.text(), "…")
+        deadline = time.monotonic() + 5.0
+        while not model.lock_calls and time.monotonic() < deadline:
+            self._app.processEvents()
         self._settle_lock(dlg)
         self.assertEqual(model.lock_calls, ["a/f.txt"])
         self.assertIn("GOVERNANCE", dlg.objectLock.text())
@@ -447,8 +457,12 @@ class DialogLoadFailureTests(unittest.TestCase):
             def get_object_tags(self, key):
                 raise RuntimeError("boom")
 
-        with patch("main_window.QMessageBox.warning", return_value=None):
+        with patch("main_window.QMessageBox.warning", return_value=None) as warned:
             dlg = TagsDialog(None, FailingModel(), "a/f.txt")
+            self.addCleanup(dlg.close)
+            # The load runs on a worker thread now.
+            _pump(self._app, lambda: warned.called)
+        self.assertTrue(warned.called)
         save = dlg._btns.button(QDialogButtonBox.StandardButton.Save)
         self.assertFalse(save.isEnabled())
 
@@ -458,7 +472,10 @@ class DialogLoadFailureTests(unittest.TestCase):
                 return [{"Key": "k", "Value": "v"}]
 
         dlg = TagsDialog(None, OkModel(), "a/f.txt")
+        self.addCleanup(dlg.close)
         save = dlg._btns.button(QDialogButtonBox.StandardButton.Save)
+        self.assertFalse(save.isEnabled(), "Save was offered before the load")
+        _pump(self._app, lambda: not dlg.busy())
         self.assertTrue(save.isEnabled())
         self.assertEqual(dlg._table.rowCount(), 1)
 
@@ -467,8 +484,11 @@ class DialogLoadFailureTests(unittest.TestCase):
             def get_object_metadata(self, key):
                 raise RuntimeError("boom")
 
-        with patch("main_window.QMessageBox.warning", return_value=None):
+        with patch("main_window.QMessageBox.warning", return_value=None) as warned:
             dlg = MetadataDialog(None, FailingModel(), "a/f.txt")
+            self.addCleanup(dlg.close)
+            _pump(self._app, lambda: warned.called)
+        self.assertTrue(warned.called)
         save = dlg.buttonBox.button(QDialogButtonBox.StandardButton.Save)
         self.assertFalse(save.isEnabled())
 class TransferSettingsDialogTests(unittest.TestCase):
@@ -1466,7 +1486,7 @@ class PreviewRenderTests(unittest.TestCase):
         self.assertIn("larger than the preview limit", dlg._status.text())
 
     def test_real_pdf_renders_when_qtpdf_is_available(self):
-        if main_window.QPdfView is None:
+        if preview_module.QPdfView is None:
             self.skipTest("QtPdf not available in this build")
         pdf = (b"%PDF-1.1\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
                b"2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
@@ -2416,6 +2436,16 @@ class PreviewEditFidelityTests(unittest.TestCase):
             self.assertEqual(put[field], self._Client.HEAD[field], field)
         self.assertEqual(put["Tagging"], "Team=Data")
         dlg._editing = False
+
+    def test_closing_during_a_save_counts_as_saved(self):
+        client = self._Client()
+        dlg = self._dlg(client)
+        dlg._toggle_edit()
+        dlg._save()
+        dlg._editing = False
+        dlg.stop_threads()
+        self.assertEqual(len(client.calls_of("put_object")), 1)
+        self.assertTrue(dlg.saved)
 
     def test_unreadable_tags_refuse_the_save(self):
         client = self._Client(tag_error=botocore.exceptions.ClientError(

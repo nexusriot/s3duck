@@ -368,6 +368,13 @@ class VersionsDialog(DialogDismissMixin, QDialog):
             QMessageBox.warning(self, "Make current", f"Failed:\n{exc}")
             return
         self._mw.log(f"restored version {v['version_id']} of {self._key}")
+        self._changed()
+
+    def _changed(self):
+        """The current object may be another one now."""
+        if hasattr(self._mw, "cdn_changed"):
+            self._mw.cdn_changed(
+                self._model, [(self._model.bucket, self._key, False)])
         self._reload()
         self._mw.navigate()
 
@@ -389,8 +396,7 @@ class VersionsDialog(DialogDismissMixin, QDialog):
             QMessageBox.warning(self, "Delete version", f"Failed:\n{exc}")
             return
         self._mw.log(f"deleted {what} {v['version_id']} of {self._key}")
-        self._reload()
-        self._mw.navigate()
+        self._changed()
 
     def _download_selected(self):
         if self._dl_thread is not None:

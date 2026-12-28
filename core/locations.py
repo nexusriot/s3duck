@@ -1,5 +1,9 @@
 """``bucket/prefix`` as a string, and the rows the switcher shows."""
 
+from core.bucket_names import (
+    bucket_name, is_arn, may_be_same_bucket, split_location,
+)
+
 
 def location_entries(buckets, bookmarks, current_bucket="") -> list:
     """
@@ -82,9 +86,10 @@ def same_store(left, right) -> bool:
         endpoint = (getattr(model, "profile_endpoint_url", "")
                     or getattr(model, "endpoint_url", "") or "")
         return (str(endpoint).rstrip("/").lower(),
-                str(getattr(model, "bucket", "") or ""),
-                str(getattr(model, "access_key", "") or ""))
-    return ident(left) == ident(right)
+                str(getattr(model, "credential_identity", None)
+                    or getattr(model, "access_key", "") or ""))
+    return ident(left) == ident(right) and may_be_same_bucket(
+        getattr(left, "bucket", ""), getattr(right, "bucket", ""))
 
 
 def move_overlap(rows):
@@ -120,7 +125,7 @@ def serialize_location(bucket, prefix) -> str:
     Its own codec rather than reusing the s3:// parser, whose meaning depends
     on which bucket happens to be open when it runs.
     """
-    name = str(bucket or "").strip().strip("/")
+    name = bucket_name(str(bucket or "").strip("/ "))
     if not name:
         return ""
     inner = str(prefix or "").strip().strip("/")
@@ -130,7 +135,7 @@ def parse_location(text) -> tuple:
     raw = str(text or "").strip().lstrip("/")
     if not raw:
         return "", ""
-    name, _, inner = raw.partition("/")
+    name, inner = split_location(raw)
     inner = inner.strip("/")
     return name.strip(), (inner + "/" if inner else "")
 
@@ -147,13 +152,14 @@ def parse_s3_location(text: str, current_bucket: str = ""):
     for scheme in ("s3://", "s3a://", "S3://"):
         if raw.lower().startswith(scheme.lower()):
             raw = raw[len(scheme):]
-            bucket, _, prefix = raw.partition("/")
+            bucket, prefix = split_location(raw)
             prefix = prefix.strip("/")
             return bucket.strip("/"), (prefix + "/" if prefix else "")
     raw = raw.lstrip("/")
-    if current_bucket:
+    # An ARN is never a folder of the bucket that happens to be open.
+    if current_bucket and not is_arn(raw):
         prefix = raw.strip("/")
         return current_bucket, (prefix + "/" if prefix else "")
-    bucket, _, prefix = raw.partition("/")
+    bucket, prefix = split_location(raw)
     prefix = prefix.strip("/")
     return bucket.strip("/"), (prefix + "/" if prefix else "")

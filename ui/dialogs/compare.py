@@ -11,13 +11,14 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 from core.naming import _human_bytes
+from core.request_meter import format_counts, predict_plan_requests
 from core.sync_plan import (
     LOCAL_DELETE_FLOOR, LOCAL_DELETE_RATIO, build_compare_plan,
-    build_sync_plan, make_content_check, split_exclude_text,
+    build_sync_plan, make_content_check, make_sync_check, split_exclude_text,
     summarize_compare_plan, summarize_sync_plan,
 )
 from core.two_way import CONFLICT, resolve_conflict
-from model import safe_local_path
+from model import run_parallel, safe_local_path
 from ui.window.two_way import plan_two_way_pass
 from utils import (
     DialogDismissMixin, FuncWorker, join_qthread, release_worker_on_finish,
@@ -149,6 +150,37 @@ class PaneCompareDialog(DialogDismissMixin, QDialog):
             return scan_local_tree(side[1])
         return clone.list_tree(side[2], cancel_event=cancel, with_etag=True)
 
+    @classmethod
+    def read_sides(cls, sides, models, cancel=None) -> list:
+        """
+        read_side for both sides at once.
+
+        Neither listing waits on the other -- each remote side has a model of
+        its own -- so a compare of two large prefixes takes as long as the
+        slower one, not the sum. When one side fails the other is told to
+        stop through *cancel* rather than being left to finish a listing
+        nobody will read; the failure itself is what is raised.
+        """
+        trees = [None, None]
+
+        def _read(index):
+            try:
+                trees[index] = cls.read_side(
+                    sides[index], models[index], cancel)
+            except Exception:
+                if cancel is not None:
+                    cancel.set()
+                raise
+
+        run_parallel((0, 1), _read, 2)
+        return trees
+
+    # Content checks in flight while comparing. A check between two remote
+    # sides is a HEAD or two; with a local side it is a file being hashed,
+    # where a few at once is all a disk has to give.
+    REMOTE_CHECK_WORKERS = 12
+    LOCAL_CHECK_WORKERS = 4
+
     @staticmethod
     def upload_part_sizes(model) -> tuple:
         """
@@ -174,13 +206,17 @@ class PaneCompareDialog(DialogDismissMixin, QDialog):
         def _run(_worker):
             models = (self.side_model(left, model),
                       self.side_model(right, model))
+            here, there = self.read_sides((left, right), models, cancel)
             return build_compare_plan(
-                self.read_side(left, models[0], cancel),
-                self.read_side(right, models[1], cancel),
+                here, there,
                 exclude=exclude,
                 content_check=make_content_check(
                     left, right, models,
-                    part_sizes=self.upload_part_sizes(model), cancel=cancel))
+                    part_sizes=self.upload_part_sizes(model), cancel=cancel),
+                check_workers=(
+                    self.LOCAL_CHECK_WORKERS
+                    if "local" in (left[0], right[0])
+                    else self.REMOTE_CHECK_WORKERS))
 
         self._thread = QThread(self)
         self._worker = FuncWorker(_run)
@@ -349,9 +385,13 @@ class WatchFolderDialog(QDialog):
     INTERVALS = ((30, "30 seconds"), (60, "1 minute"), (300, "5 minutes"),
                  (900, "15 minutes"), (3600, "1 hour"))
 
-    def __init__(self, parent, bucket, prefix, config=None):
+    def __init__(self, parent, bucket, prefix, config=None,
+                 reconcile_every=0):
         super().__init__(parent)
         config = dict(config or {})
+        # How often an upload watch lists the bucket side even though the
+        # folder has not changed (every Nth check); 0 or 1 is every check.
+        self._reconcile_every = int(reconcile_every or 0)
         self.setWindowTitle("Watch a folder")
         self.setMinimumWidth(520)
 
@@ -427,7 +467,19 @@ class WatchFolderDialog(QDialog):
             f"{LOCAL_DELETE_FLOOR} files or {int(LOCAL_DELETE_RATIO * 100)}% "
             "of the folder is refused and the watch stops, so an emptied "
             "bucket or a wrong prefix cannot empty the folder unattended."
-            if down else "")
+            if down else self._drift_note())
+
+    def _drift_note(self) -> str:
+        """What an upload watch does not notice straight away, and when."""
+        if self._reconcile_every <= 1:
+            return ""
+        return (
+            "A change in the folder is picked up within seconds where the "
+            "system reports it, and at the next check otherwise. While the "
+            "folder is unchanged the bucket side is not listed, to save "
+            f"requests: it is compared in full every {self._reconcile_every} "
+            "checks, so an object changed or deleted in the bucket by "
+            "someone else is noticed, and put back, only then.")
 
     def _browse(self):
         path = QFileDialog.getExistingDirectory(self, "Folder to watch")
@@ -496,6 +548,14 @@ class SyncDialog(DialogDismissMixin, QDialog):
         self._delete_extra = QCheckBox(
             "Delete files at the destination that are missing at the source")
 
+        self._checksum = QCheckBox(
+            "Compare contents (checksum) instead of modification times")
+        self._checksum.setToolTip(
+            "Reads every local file whose size matches its object and checks "
+            "it against the object's ETag. A file that cannot be compared "
+            "(SSE-KMS or SSE-C, or a multipart upload at an unknown part "
+            "size) is transferred.")
+
         self._exclude = QLineEdit()
         self._exclude.setPlaceholderText(
             "Exclude, e.g.  *.tmp  node_modules/  .git/")
@@ -552,6 +612,7 @@ class SyncDialog(DialogDismissMixin, QDialog):
         lay.addLayout(dir_row)
         lay.addLayout(exclude_row)
         lay.addWidget(self._delete_extra)
+        lay.addWidget(self._checksum)
         lay.addWidget(self._info)
         lay.addWidget(self._table, 1)
         lay.addLayout(row)
@@ -568,6 +629,7 @@ class SyncDialog(DialogDismissMixin, QDialog):
         self._both.toggled.connect(self.invalidate_plan)
         self._both.toggled.connect(self._sync_direction_widgets)
         self._delete_extra.toggled.connect(self.invalidate_plan)
+        self._checksum.toggled.connect(self.invalidate_plan)
         self._exclude.textChanged.connect(self.invalidate_plan)
 
     def inputs(self) -> tuple:
@@ -578,7 +640,8 @@ class SyncDialog(DialogDismissMixin, QDialog):
         """
         return (self._local.text().strip(), self.direction(),
                 self._exclude.text(), self._delete_extra.isChecked(),
-                self._model.bucket, self._prefix)
+                self._model.bucket, self._prefix,
+                self._checksum.isChecked())
 
     def invalidate_plan(self, *_args):
         """Drop the reviewed plan once any input it was built from changes."""
@@ -611,6 +674,7 @@ class SyncDialog(DialogDismissMixin, QDialog):
         both = self._both.isChecked()
         # Two-way deletes come from the recorded state, never from a switch.
         self._delete_extra.setEnabled(not both)
+        self._checksum.setEnabled(not both)
         for button in (self._btn_keep_local, self._btn_keep_remote):
             button.setVisible(both)
 
@@ -654,6 +718,7 @@ class SyncDialog(DialogDismissMixin, QDialog):
         prefix = self._prefix
         direction = self.direction()
         delete_extra = self._delete_extra.isChecked()
+        checksum = self._checksum.isChecked()
         exclude = self.exclude_patterns()
         self._scan_inputs = self.inputs()
         clone = self._model.clone_for_worker()
@@ -667,14 +732,35 @@ class SyncDialog(DialogDismissMixin, QDialog):
             if direction == "both":
                 return plan_two_way_pass(clone, local_dir, prefix, state_file,
                                          exclude=exclude, cancel_event=cancel)
-            remote = clone.list_tree(prefix, cancel_event=cancel)
-            # Strict when the plan deletes on the remote side whatever the
-            # scan does not report: an unreadable subfolder must be an error,
-            # not a subtree that "no longer exists locally".
-            local = scan_local_tree(
-                local_dir, strict=(direction == "upload" and delete_extra))
+            trees = {}
+
+            def _read(side):
+                try:
+                    if side == "remote":
+                        trees[side] = clone.list_tree(
+                            prefix, cancel_event=cancel, with_etag=True)
+                    else:
+                        # Strict when the plan deletes on the remote side
+                        # whatever the scan does not report: an unreadable
+                        # subfolder must be an error, not a subtree that
+                        # "no longer exists locally".
+                        trees[side] = scan_local_tree(
+                            local_dir,
+                            strict=(direction == "upload" and delete_extra))
+                except Exception:
+                    # The other side's listing is no longer wanted.
+                    cancel.set()
+                    raise
+
+            # The folder walk and the listing do not wait on each other.
+            run_parallel(("remote", "local"), _read, 2)
+            local, remote = trees["local"], trees["remote"]
             return build_sync_plan(local, remote, direction=direction,
-                                   delete_extra=delete_extra, exclude=exclude)
+                                   delete_extra=delete_extra, exclude=exclude,
+                                   checksum=checksum,
+                                   content_check=make_sync_check(
+                                       local_dir, clone, prefix,
+                                       cancel=cancel))
 
         self._thread = QThread(self)
         self._worker = FuncWorker(_scan)
@@ -729,6 +815,9 @@ class SyncDialog(DialogDismissMixin, QDialog):
                 if k != "bytes" and v]
         text = "  ".join(bits) + \
             f"   ({_human_bytes(summary['bytes'])} to transfer)"
+        requests = self._requests_text()
+        if requests:
+            text += f"\nAbout {requests}"
         if summary.get(CONFLICT):
             text += (f"\n{summary[CONFLICT]} conflict(s) will be left alone "
                      "unless you resolve them (select, then Keep local / "
@@ -738,6 +827,17 @@ class SyncDialog(DialogDismissMixin, QDialog):
                      "key has no single local name (e.g. a double slash).")
         self._info.setText(text)
         self._btn_run.setEnabled(bool(self.actionable()))
+
+    def _requests_text(self) -> str:
+        """What running the plan would send, roughly."""
+        threshold = getattr(self._model, "multipart_threshold_bytes", 0)
+        part_size = getattr(self._model, "multipart_chunksize_bytes", 0)
+        if not threshold or not part_size:
+            return ""
+        is_aws = getattr(self._model, "is_aws_endpoint", None)
+        return format_counts(
+            predict_plan_requests(self.actionable(), threshold, part_size),
+            priced=bool(is_aws and is_aws()))
 
     def actionable(self):
         return [a for a in self._actions
@@ -767,7 +867,7 @@ class SyncDialog(DialogDismissMixin, QDialog):
             self.invalidate_plan()
             return
         (local_dir, direction, _exclude, _delete,
-         bucket, prefix) = self._plan_inputs
+         bucket, prefix, _checksum) = self._plan_inputs
         self.accept()
         if direction == "both":
             self._mw.start_two_way_sync(

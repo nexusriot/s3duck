@@ -18,6 +18,8 @@ Defaults do the padding's job now, and they do it per field.
 
 from dataclasses import dataclass, replace
 
+from core.credentials import ROLE_FIELDS
+
 
 # A profile's name is a path segment in the settings file: "team" owns the
 # keys "bookmarks/team", "pending_queue/team", ... and removing one of those
@@ -45,6 +47,21 @@ def safe_profile_name(name) -> str:
     return name
 
 
+# Plain text fields of a profile that came after its settings became too many
+# to spell out at every place that copies one. All are optional strings,
+# stored, exported and imported under these names.
+EXTRA_FIELDS = ROLE_FIELDS + ("cdn_distribution", "cdn_path_map")
+
+
+def extra_fields(source) -> dict:
+    """The EXTRA_FIELDS of *source*, a mapping or an object, as text."""
+    def read(name):
+        value = (source.get(name) if hasattr(source, "get")
+                 else getattr(source, name, ""))
+        return str(value or "").strip()
+    return {name: read(name) for name in EXTRA_FIELDS}
+
+
 @dataclass(frozen=True)
 class ProfileSettings:
     """Everything about one S3 connection: where, as whom, and how."""
@@ -70,6 +87,17 @@ class ProfileSettings:
     session_expires: str = ""   # when a temporary session runs out
     aws_profile: str = ""       # a ~/.aws profile to re-read keys from
     credential_process: str = ""
+
+    # A session started with those credentials; see core.credentials
+    role_arn: str = ""
+    role_external_id: str = ""
+    role_session_name: str = ""
+    role_duration: str = ""     # seconds; empty is the service's default
+    mfa_serial: str = ""
+
+    # The CloudFront distribution in front of the bucket; see core.cdn
+    cdn_distribution: str = ""
+    cdn_path_map: str = ""
 
     # Policy
     read_only: bool = False

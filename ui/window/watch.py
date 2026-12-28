@@ -2,10 +2,11 @@
 
 import json
 import os
-from PyQt6.QtCore import QThread, QTimer
+from PyQt6.QtCore import QFileSystemWatcher, QThread, QTimer
 from PyQt6.QtWidgets import QDialog
 from core.sync_plan import (
     build_exclude_matcher, build_sync_plan, local_delete_guard,
+    make_sync_check,
 )
 from ui.dialogs.compare import WatchFolderDialog
 from utils import (
@@ -13,11 +14,27 @@ from utils import (
 )
 
 
+# An upload watch lists the remote prefix only when the local folder differs
+# from the last pass that found the two sides equal -- and on every Nth pass
+# regardless, because a change made in the bucket by someone else shows up
+# nowhere in the local scan. A million-object prefix is 1,000 LISTs per pass;
+# at the default interval this turns 288,000 a day into 24,000.
+WATCH_FULL_RECONCILE_EVERY = 12
+# How long the folder must stay quiet after a change before the pass it
+# triggers. An editor saving, or a copy of many files, is a burst of events;
+# one pass after the burst is enough, and it sees whole files.
+WATCH_EVENT_DEBOUNCE_MS = 2000
+# Past this many directories the folder is not watched for events at all and
+# the interval alone drives the passes: each directory is an OS watch handle,
+# and those are a per-user budget shared with every other program.
+WATCH_EVENT_MAX_DIRS = 2000
+
+
 class WatchSkipped(Exception):
     """A watch pass that would act on a local tree it could not trust."""
 
 
-def plan_watch_pass(local, remote, config, direction):
+def plan_watch_pass(local, remote, config, direction, content_check=None):
     """
     One pass's plan, and how many destination files the mirror manages.
 
@@ -30,7 +47,8 @@ def plan_watch_pass(local, remote, config, direction):
     exclude = config.get("exclude") or ""
     plan = build_sync_plan(
         local, remote, direction=direction,
-        delete_extra=bool(config.get("delete_extra")), exclude=exclude)
+        delete_extra=bool(config.get("delete_extra")), exclude=exclude,
+        content_check=content_check)
     excluded = build_exclude_matcher(exclude)
     destination = local if direction == "download" else remote
     managed = sum(1 for rel in destination if not excluded(rel))
@@ -51,9 +69,9 @@ def _recreatable_download_root(local_root, direction) -> bool:
             and os.path.isdir(os.path.dirname(root)))
 
 
-def scan_watch_pass(local_root, remote, config, direction="upload"):
+def scan_watch_local(local_root, direction="upload") -> dict:
     """
-    Scan the local folder and plan one watch pass, or raise WatchSkipped.
+    The local side of one watch pass, or raise WatchSkipped.
 
     REGRESSION (critical, data loss): the local scan reported a missing or
     unreadable folder as an EMPTY one, and with "delete extras" on the plan
@@ -61,11 +79,23 @@ def scan_watch_pass(local_root, remote, config, direction="upload"):
     or a renamed folder emptied the backup on the next tick, unasked.
     """
     try:
-        local = scan_local_tree(local_root, strict=True)
+        return scan_local_tree(local_root, strict=True)
     except OSError as exc:
         if not _recreatable_download_root(local_root, direction):
             raise WatchSkipped(f"cannot read {local_root}: {exc}") from exc
-        local = {}
+        return {}
+
+
+def scan_watch_pass(local_root, remote, config, direction="upload",
+                    local=None, content_check=None):
+    """
+    Scan the local folder and plan one watch pass, or raise WatchSkipped.
+
+    *local* is a scan the caller already made (scan_watch_local), so the
+    folder is not walked twice.
+    """
+    if local is None:
+        local = scan_watch_local(local_root, direction)
     if (direction != "download" and config.get("delete_extra")
             and not local and remote):
         # An empty folder that used to hold files looks exactly like a mount
@@ -73,7 +103,52 @@ def scan_watch_pass(local_root, remote, config, direction="upload"):
         raise WatchSkipped(
             f"{local_root} is empty but the remote prefix holds "
             f"{len(remote)} object(s); not deleting them")
-    return plan_watch_pass(local, remote, config, direction)
+    return plan_watch_pass(local, remote, config, direction,
+                           content_check=content_check)
+
+
+def remote_listing_needed(local, clean_local, quiet_passes, direction,
+                          every=None) -> bool:
+    """
+    Whether this pass has to list the remote prefix.
+
+    False only for an upload watch whose folder is byte-for-byte (by name,
+    size and mtime) what it was at the last pass that found nothing to do,
+    and only until the *every*-th pass comes round. A download watch always
+    lists: the bucket is the side it follows.
+    """
+    if direction == "download" or clean_local is None:
+        return True
+    if every is None:
+        every = WATCH_FULL_RECONCILE_EVERY
+    if quiet_passes >= max(1, int(every)) - 1:
+        return True
+    return local != clean_local
+
+
+def watchable_dirs(local_root, limit=None):
+    """
+    Every directory under *local_root*, itself included, or None when there
+    are more than *limit* (or the tree cannot be read): then it is not worth,
+    or not possible, watching for events. Symlinked directories are skipped,
+    as the scan skips them.
+    """
+    if limit is None:
+        limit = WATCH_EVENT_MAX_DIRS
+    root = os.path.abspath(local_root or "")
+    if not os.path.isdir(root):
+        return None
+    out = []
+    try:
+        for dirpath, dirnames, _files in os.walk(root):
+            dirnames[:] = [d for d in dirnames
+                           if not os.path.islink(os.path.join(dirpath, d))]
+            out.append(dirpath)
+            if len(out) > limit:
+                return None
+    except OSError:
+        return None
+    return out
 
 
 class WatchMixin:
@@ -89,7 +164,8 @@ class WatchMixin:
             return
         prefix = self.data_model.current_folder or ""
         dlg = WatchFolderDialog(
-            self, self.data_model.bucket, prefix, self._watch_config)
+            self, self.data_model.bucket, prefix, self._watch_config,
+            reconcile_every=WATCH_FULL_RECONCILE_EVERY)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         config = dlg.config()
@@ -112,6 +188,8 @@ class WatchMixin:
         if self._watch_thread is None:
             self._watch_scan_config = dict(config)
         self._watch_problem = ""
+        self._forget_clean_watch_pass()
+        self._stop_watch_events()
         if self._watch_timer is None:
             self._watch_timer = QTimer(self)
             self._watch_timer.timeout.connect(self._watch_tick)
@@ -129,8 +207,92 @@ class WatchMixin:
         if self._watch_timer is not None:
             self._watch_timer.stop()
         self._watch = None
+        self._watch_content_memo = {}
+        self._forget_clean_watch_pass()
+        self._stop_watch_events()
         self._update_watch_status()
         self.log("stopped watching")
+
+    def _forget_clean_watch_pass(self):
+        """The next pass lists the remote side, whatever the folder says."""
+        self._watch_clean_local = None
+        self._watch_quiet_passes = 0
+
+    def _stop_watch_events(self):
+        debounce = getattr(self, "_watch_event_timer", None)
+        if debounce is not None:
+            debounce.stop()
+        self._watch_event_pending = False
+        self._drop_watch_fs()
+
+    def _drop_watch_fs(self):
+        """Stop watching for events; a pass already asked for still runs."""
+        watcher = getattr(self, "_watch_fs", None)
+        self._watch_fs = None
+        if watcher is not None:
+            try:
+                watcher.directoryChanged.disconnect(self._on_watch_dir_changed)
+            except (TypeError, RuntimeError):
+                pass
+            watcher.deleteLater()
+
+    def watch_events_active(self) -> bool:
+        return getattr(self, "_watch_fs", None) is not None
+
+    def _sync_watch_events(self, dirs):
+        """
+        Watch *dirs* (the folder's directories, from the pass just made) so
+        a local change starts a pass a moment later instead of waiting out
+        the interval.
+
+        Best effort, and silent when it cannot be done: too many
+        directories, or the OS refusing a watch (its handle limit, a
+        filesystem without change notification), just leaves the interval
+        doing all the work, as it always did. A half-watched tree would look
+        prompt and quietly not be, so any refusal drops the lot.
+        """
+        watch = self._watch or {}
+        if (watch.get("direction") or "upload") == "download" or not dirs:
+            # Mirroring down follows the bucket; its own downloads would be
+            # the only local events.
+            self._drop_watch_fs()
+            return False
+        watcher = getattr(self, "_watch_fs", None)
+        if watcher is None:
+            watcher = self._watch_fs = QFileSystemWatcher(self)
+            watcher.directoryChanged.connect(self._on_watch_dir_changed)
+        wanted = set(dirs)
+        have = set(watcher.directories())
+        gone = sorted(have - wanted)
+        if gone:
+            watcher.removePaths(gone)
+        new = sorted(wanted - have)
+        if new and watcher.addPaths(new):
+            # addPaths returns what it could NOT watch.
+            self._drop_watch_fs()
+            return False
+        return True
+
+    def _on_watch_dir_changed(self, _path):
+        if not self._watch:
+            return
+        debounce = getattr(self, "_watch_event_timer", None)
+        if debounce is None:
+            debounce = self._watch_event_timer = QTimer(self)
+            debounce.setSingleShot(True)
+            debounce.timeout.connect(self._on_watch_event_settled)
+        # Restarted by every event, so a burst is followed by one pass.
+        debounce.start(WATCH_EVENT_DEBOUNCE_MS)
+
+    def _on_watch_event_settled(self):
+        if not self._watch:
+            return
+        if self._watch_thread is not None:
+            # A pass is in flight and may have scanned before this change:
+            # run another when it lands.
+            self._watch_event_pending = True
+            return
+        self._watch_tick()
 
     def _update_watch_status(self):
         if not self._watch:
@@ -168,10 +330,31 @@ class WatchMixin:
         clone.bucket = config["bucket"]
 
         direction = config.get("direction") or "upload"
+        clean_local = getattr(self, "_watch_clean_local", None)
+        quiet_passes = getattr(self, "_watch_quiet_passes", 0)
+
+        # What each file was found to hold, so a pass every few seconds does
+        # not read the same unchanged files again.
+        memo = self.__dict__.setdefault("_watch_content_memo", {})
 
         def _scan(_w):
-            remote = clone.list_tree(config["prefix"])
-            return scan_watch_pass(config["local"], remote, config, direction)
+            # Local first: it decides whether the remote side is read at all.
+            local = scan_watch_local(config["local"], direction)
+            dirs = (watchable_dirs(config["local"])
+                    if direction != "download" else None)
+            if not remote_listing_needed(local, clean_local, quiet_passes,
+                                         direction):
+                return {"plan": [], "local_count": 0, "remote_skipped": True,
+                        "dirs": dirs}
+            remote = clone.list_tree(config["prefix"], with_etag=True)
+            result = scan_watch_pass(config["local"], remote, config,
+                                     direction, local=local,
+                                     content_check=make_sync_check(
+                                         config["local"], clone,
+                                         config["prefix"], memo=memo))
+            result["local"] = local
+            result["dirs"] = dirs
+            return result
 
         self._watch_thread = QThread(self)
         self._watch_worker = FuncWorker(_scan)
@@ -191,7 +374,15 @@ class WatchMixin:
             return
         if self._watch != self._watch_scan_config:
             return
+        if getattr(self, "_watch_event_pending", False):
+            # A change arrived while this pass was scanning. Asked for through
+            # the debounce, so it runs after this handler, not inside it.
+            self._watch_event_pending = False
+            self._on_watch_dir_changed("")
         if exc is not None:
+            # Whatever was known about the two sides agreeing is not trusted
+            # across a pass that could not complete.
+            self._forget_clean_watch_pass()
             # Visible, not just logged: a watch that has stopped doing its
             # job must not keep looking like it is doing it.
             self._watch_problem = str(exc)
@@ -203,10 +394,24 @@ class WatchMixin:
             self._watch_problem = ""
             self._update_watch_status()
         result = result or {}
+        self._sync_watch_events(result.get("dirs"))
+        if result.get("remote_skipped"):
+            # The folder is as the last clean pass left it; the prefix was
+            # not listed. Counted, so the full comparison still comes round.
+            self._watch_quiet_passes = getattr(
+                self, "_watch_quiet_passes", 0) + 1
+            return
         actions = [entry for entry in (result.get("plan") or [])
                    if entry.get("action") != "skip"]
         if not actions:
+            # Both sides agree: this scan is what later passes compare the
+            # folder with before deciding to list the prefix again.
+            self._watch_clean_local = result.get("local")
+            self._watch_quiet_passes = 0
             return
+        # Work to do, so the sides differ until it is done -- and it may
+        # fail. Only a later pass that finds nothing makes them "clean".
+        self._forget_clean_watch_pass()
         direction = self._watch.get("direction") or "upload"
         # Both directions: an unmounted or emptied local folder makes every
         # object an "extra" for an upload watch, exactly as an emptied bucket

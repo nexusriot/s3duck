@@ -44,7 +44,7 @@ class _FakeModel:
                 out.append(Item(rest, FSObjectType.FILE, "", len(body)))
         return out
 
-    def list_tree(self, prefix=""):
+    def list_tree(self, prefix="", with_etag=False):
         return {k[len(prefix):]: (len(v), 0) for k, v in self.objects.items()
                 if k.startswith(prefix) and not k.endswith("/")}
 
@@ -103,7 +103,7 @@ class CliTests(unittest.TestCase):
                          EXIT_USAGE)
         code, _out, err = self.run_cli("cp", "a", "b")
         self.assertEqual(code, EXIT_USAGE)
-        self.assertIn("exactly one side", err)
+        self.assertIn("at least one side", err)
         code, _out, err = self.run_cli("cp", self.tmp.name, "s3://b/x/")
         self.assertEqual(code, EXIT_USAGE)
         self.assertIn("use -r", err)

@@ -2,10 +2,14 @@
 """
 
 import botocore.exceptions
+import threading
+from core.bucket_names import DIRECTORY
 from core.entries import FSObjectType, Item
 from core.errors import TransferCancelled
 from core.naming import as_epoch
 from core.search import content_type_matches, parse_tag_filter, tags_match
+from s3.binding import _response_headers
+from s3.common import run_parallel
 
 
 def expecting_region(exc) -> str:
@@ -59,6 +63,11 @@ def _common_folder(prefixes):
     return "/".join(common) + "/" if common else None
 
 
+# Begins a "Load more" marker that is a continuation token rather than a key;
+# no key can start with it, NUL having no spelling in a listing.
+TOKEN_MARKER = "\0token\0"
+
+
 class ListingMixin:
     """Reading what is in a bucket or under a prefix.
     """
@@ -77,6 +86,13 @@ class ListingMixin:
         """
         # build initial region candidates, dedupe while preserving order
         initial_candidates = ["us-east-1", self.profile_region, self.region_name]
+        # The region that answered last time goes first. Without it every
+        # call re-walked the candidates from us-east-1, being refused on the
+        # way each time on a backend that wants another.
+        cache = getattr(self, "account_cache", None)
+        slot = ("list-buckets-region", self.profile_endpoint_url)
+        if cache is not None and cache.get(slot):
+            initial_candidates.insert(0, cache[slot])
         queue = []
         for r in initial_candidates:
             if r and r not in queue:
@@ -104,6 +120,8 @@ class ListingMixin:
                 )
                 buckets_resp = tmp_client.list_buckets()
                 last_err = None
+                if cache is not None:
+                    cache[slot] = candidate_region
                 break  # success
             except botocore.exceptions.ClientError as exc:
                 last_err = exc
@@ -119,10 +137,13 @@ class ListingMixin:
         items = []
         for b in buckets_resp.get("Buckets", []):
             items.append(Item(b["Name"], FSObjectType.BUCKET, "", 0))
+        for name in self.list_directory_buckets():
+            items.append(Item(name, FSObjectType.BUCKET, "", 0))
         return items
 
     def _list_bucket_once(self, client_obj, bucket_name, prefix,
-                          page_cb=None, max_items=0):
+                          page_cb=None, max_items=0, start_after="",
+                          flat=False):
         """
         Try to list 'prefix' in 'bucket_name' using client_obj once.
 
@@ -136,42 +157,85 @@ class ListingMixin:
 
         ``page_cb(count)`` is called after every page so a caller can show
         progress: a prefix with a hundred thousand direct children used to
-        take a long, completely silent minute.
+        take a long, completely silent minute. An exception it raises stops
+        the walk before the next page is asked for and comes back as the
+        fatal one -- which is how a listing nobody is waiting for any more
+        is cancelled.
+
+        ``start_after`` resumes a capped listing: only keys strictly after it
+        come back. ``flat`` drops the delimiter, so every key under the
+        prefix is one row named by its path relative to it.
+
+        A capped walk leaves the key to resume after in
+        ``self._listing_marker`` ("" when the listing is complete).
         """
         paginator = client_obj.get_paginator("list_objects_v2")
         items = []
         truncated = False
         limit = int(max_items or 0)
+        base = prefix or ""
+        # The last key of the pages kept whole; S3 returns keys in order, so
+        # it is also the largest.
+        marker = ""
+        self._listing_marker = ""
+        request = dict(Bucket=bucket_name, Prefix=base)
+        if not flat:
+            request["Delimiter"] = "/"
+        # A directory bucket is not listed in key order, so there is no key to
+        # resume after: the marker is the service's own token, and a capped
+        # listing ends with the page that reaches the cap.
+        unordered = self.location_kind(bucket_name) == DIRECTORY
+        if unordered and start_after.startswith(TOKEN_MARKER):
+            request["ContinuationToken"] = start_after[len(TOKEN_MARKER):]
+            start_after = ""
+        elif start_after:
+            request["StartAfter"] = start_after
         # One try around BOTH building the iterator and walking it. paginate()
         # sends nothing -- it returns a lazy PageIterator -- so every failure,
         # the region hint included, arrives on the first `for page in pages`.
         # Reading the hint next to paginate() meant it was never read at all:
         # the mismatch surfaced one line further down, where it was classified
         # as fatal, and `list()`'s retry in the hinted region never ran.
+        first_page = True
         try:
-            pages = paginator.paginate(
-                Bucket=bucket_name,
-                Prefix=prefix or "",
-                Delimiter="/",
-            )
+            pages = paginator.paginate(**request)
             for page in pages:
+                if first_page:
+                    first_page = False
+                    self.last_listing_headers = _response_headers(page)
                 folders = [fld2["Prefix"] for fld2 in page.get("CommonPrefixes", [])]
                 objects = [obj for obj in page.get("Contents", [])]
+                # (key, Item) for this page, so a cap can cut it in key
+                # order and name the key to resume after.
+                entries = []
 
                 for folder in folders:
+                    if start_after and folder == start_after:
+                        # Resuming after a folder: every key inside it sorts
+                        # after the marker, so the folder is reported again.
+                        continue
                     s = folder.split("/")
                     if len(s) > 1:
                         folder_name = s[-2]
                     else:
                         folder_name = folder.rstrip("/")
-                    items.append(Item(folder_name, FSObjectType.FOLDER, "", 0))
+                    entries.append(
+                        (folder, Item(folder_name, FSObjectType.FOLDER, "", 0)))
 
                 for obj in objects:
                     key = obj["Key"]
-                    if key == (prefix or ""):
+                    if key == base:
                         continue
-                    filename = key.split("/")[-1]
-                    items.append(
+                    if flat:
+                        # A folder placeholder is not something a flat view
+                        # can show as a file; its contents are listed anyway.
+                        if key.endswith("/"):
+                            continue
+                        filename = key[len(base):]
+                    else:
+                        filename = key.split("/")[-1]
+                    entries.append((
+                        key,
                         Item(
                             filename,
                             FSObjectType.FILE,
@@ -179,11 +243,38 @@ class ListingMixin:
                             obj["Size"],
                             storage_class=obj.get("StorageClass") or "STANDARD",
                             etag=(obj.get("ETag") or "").replace('"', ""),
-                        )
-                    )
+                        ),
+                    ))
+
+                if unordered:
+                    items.extend(item for _key, item in entries)
+                elif limit and len(items) + len(entries) > limit:
+                    # Folders and files arrive as two lists, so the page is
+                    # put in key order before it is cut: what is kept must be
+                    # exactly the keys up to the marker, or resuming after it
+                    # would skip some and repeat none.
+                    entries.sort(key=lambda entry: entry[0])
+                    kept = entries[:max(0, limit - len(items))]
+                    if kept:
+                        marker = kept[-1][0]
+                    items.extend(item for _key, item in kept)
+                    # One past the cap, so the check below still sees it.
+                    items.append(entries[len(kept)][1])
+                else:
+                    if entries:
+                        marker = max(marker, max(key for key, _i in entries))
+                    items.extend(item for _key, item in entries)
 
                 if page_cb is not None:
-                    page_cb(len(items))
+                    page_cb(min(len(items), limit) if limit and not unordered
+                            else len(items))
+                if unordered:
+                    token = page.get("NextContinuationToken")
+                    if limit and len(items) >= limit and token:
+                        truncated = True
+                        self._listing_marker = TOKEN_MARKER + token
+                        break
+                    continue
                 # Strictly past the limit, not merely at it: a prefix holding
                 # exactly *limit* entries is complete, and reporting it as
                 # truncated told the user to raise a cap that was not
@@ -194,6 +285,7 @@ class ListingMixin:
                     # the caller says so instead of pretending this is all.
                     del items[limit:]
                     truncated = True
+                    self._listing_marker = marker
                     break
         except botocore.exceptions.ClientError as exc:
             # A named region is a retry, not a failure: the caller tries it
@@ -210,9 +302,14 @@ class ListingMixin:
 
         return True, items, None, None, truncated
 
-    def list(self, fld, page_cb=None, max_items=0):
+    def list(self, fld, page_cb=None, max_items=0, start_after="",
+             flat=False):
         """
         List objects/prefixes in the currently selected bucket under prefix 'fld'.
+
+        ``start_after`` continues a capped listing from the key in
+        ``last_listing_marker``; ``flat`` lists every key under the prefix
+        instead of one level.
 
         Adaptive region logic like list_buckets(), but bucket-scoped:
         - First try with the current active client/region.
@@ -223,14 +320,17 @@ class ListingMixin:
         """
         prefix = fld or ""
         self.last_listing_truncated = False
+        self.last_listing_marker = ""
+        extra = dict(start_after=start_after or "", flat=bool(flat))
 
         # 1. Try with the current live client
         ok, items, hinted_region, fatal_exc, cut = self._list_bucket_once(
             self.client, self.bucket, prefix, page_cb=page_cb,
-            max_items=max_items
+            max_items=max_items, **extra
         )
         if ok:
             self.last_listing_truncated = cut
+            self.last_listing_marker = self._listing_marker if cut else ""
             return items
         if fatal_exc:
             # true fatal -> raise original error with details
@@ -242,13 +342,14 @@ class ListingMixin:
             (ok2, items2, _hint2,
              fatal_exc2, cut2) = self._list_bucket_once(
                 tmp_client, self.bucket, prefix, page_cb=page_cb,
-                max_items=max_items
+                max_items=max_items, **extra
             )
             if ok2:
                 # success in new region -> adopt it permanently for this bucket
                 self.region_name = hinted_region
                 self._client = tmp_client
                 self.last_listing_truncated = cut2
+                self.last_listing_marker = self._listing_marker if cut2 else ""
                 return items2
             if fatal_exc2:
                 raise fatal_exc2
@@ -271,15 +372,44 @@ class ListingMixin:
         STANDARD object rather than naming it, so an absent one is read as
         STANDARD, exactly as HeadObject's silence is.
         """
-        def _fetch():
+        def _walk(under, delimiter=None):
+            """Rows and sub-prefixes of one listing, paged to the end."""
             paginator = self.client.get_paginator("list_objects_v2")
-            pages = paginator.paginate(Bucket=self.bucket, Prefix=prefix)
-            result = []
-            for page in pages:
+            request = dict(Bucket=self.bucket, Prefix=under)
+            if delimiter:
+                request["Delimiter"] = delimiter
+            rows, folders = [], []
+            for page in paginator.paginate(**request):
                 for obj in page.get("Contents", []) or []:
-                    result.append((obj.get("Key"), obj.get("Size"),
-                                   obj.get("StorageClass") or "STANDARD"))
-            return result
+                    rows.append((obj.get("Key"), obj.get("Size"),
+                                 obj.get("StorageClass") or "STANDARD"))
+                for entry in page.get("CommonPrefixes", []) or []:
+                    if entry.get("Prefix"):
+                        folders.append(entry["Prefix"])
+            return rows, folders
+
+        def _fetch():
+            if not getattr(self, "parallel_walk", False):
+                return _walk(prefix)[0]
+            # One level with a delimiter, then every folder found there on
+            # its own connection. A listing is paged strictly in sequence,
+            # so a wide tree read as one listing waits a round trip per
+            # thousand keys however many connections are idle. This costs a
+            # few more LISTs -- at least one per folder, where the single
+            # walk shared pages between them -- which is why it is opt-in.
+            rows, folders = _walk(prefix, delimiter="/")
+            if folders:
+                found = {}
+
+                def _one(folder):
+                    found[folder] = _walk(folder)[0]
+
+                run_parallel(folders, _one, self.PARALLEL_WALK_WORKERS)
+                for folder in folders:
+                    rows.extend(found[folder])
+                # The order one listing would have returned.
+                rows.sort(key=lambda row: row[0] or "")
+            return rows
 
         try:
             return _fetch()
@@ -379,6 +509,101 @@ class ListingMixin:
                 self.region_name = old_region
                 self.use_path = old_use_path
                 self._client = old_client
+
+    def scan_prefix(self, prefix: str = "", bucket_name: str = None,
+                    cancel_event=None, log_fn=None):
+        """
+        Walk every object under *prefix*, yielding
+        ``(key, size, storage_class, etag, last_modified)`` as the pages
+        arrive.
+
+        Everything a recursive tool asks of a listing is in the one element
+        ListObjectsV2 already returns, so Usage, the size explorer and the
+        duplicate finder can all be fed from this single walk instead of each
+        making its own. Folder placeholders are yielded too; the caller that
+        has no use for them skips keys ending in "/".
+
+        A bucket this model is already bound to is listed with the client it
+        has: the probe that binding costs was paid when the bucket was
+        opened. Only a bucket named from outside (Usage on a row of the
+        bucket list) is bound here, with the same hints an open would use.
+        A generator holds nothing back, so a region error is retried only
+        while no row has been handed out.
+        """
+        bucket = bucket_name or self.bucket
+        if not bucket:
+            raise ValueError("Bucket is empty; select a bucket first")
+        bound = bucket == self.bucket
+
+        def _hinted_client(first_exc):
+            try:
+                region_hint, endpoint_hint = self.get_bucket_hints(bucket)
+            except Exception:
+                region_hint, endpoint_hint = None, None
+            if not region_hint and not endpoint_hint:
+                raise first_exc
+            candidate = endpoint_hint
+            if not candidate and region_hint:
+                try:
+                    candidate = self.build_region_swapped_endpoint(
+                        self.profile_endpoint_url or self.endpoint_url,
+                        region_hint)
+                except Exception:
+                    candidate = None
+            saved = (self.endpoint_url, self.region_name, self.use_path,
+                     self._client)
+            try:
+                if candidate:
+                    self.endpoint_url = candidate
+                if region_hint:
+                    self.region_name = region_hint
+                self._client = None  # force rebuild with seeded values
+                return self._try_bind_bucket(bucket)[0]
+            finally:
+                (self.endpoint_url, self.region_name, self.use_path,
+                 self._client) = saved
+
+        handed_out = False
+        retried = False
+        client = None
+        while True:
+            try:
+                if client is None:
+                    client = (self.client if bound
+                              else self._try_bind_bucket(bucket)[0])
+                paginator = client.get_paginator("list_objects_v2")
+                for page in paginator.paginate(
+                        Bucket=bucket, Prefix=prefix or ""):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise TransferCancelled("cancelled")
+                    for obj in page.get("Contents", []) or []:
+                        key = obj.get("Key") or ""
+                        if not key:
+                            continue
+                        handed_out = True
+                        yield (
+                            key,
+                            int(obj.get("Size") or 0),
+                            obj.get("StorageClass") or "STANDARD",
+                            self.normalize_etag(obj.get("ETag")),
+                            obj.get("LastModified"),
+                        )
+                return
+            except TransferCancelled:
+                raise
+            except Exception as exc:
+                if handed_out or retried:
+                    raise
+                retried = True
+                if bound:
+                    if not self._is_region_error(exc):
+                        raise
+                    if log_fn:
+                        log_fn(f"Region error scanning '{prefix}': {exc}")
+                    self.rebind_bucket(log_fn=log_fn)
+                    client = self.client
+                else:
+                    client = _hinted_client(exc)
 
     def prefix_has_anything(self, prefix: str) -> bool:
         """
@@ -480,10 +705,28 @@ class ListingMixin:
         enough. A listing rather than a HEAD, so the answer needs the same
         permission the rest of the overwrite check already does.
         """
+        if self.in_directory_bucket():
+            return self._head_size(key) is not None
         resp = self.client.list_objects_v2(
             Bucket=self.bucket, Prefix=key, MaxKeys=1)
         return any(obj.get("Key") == key
                    for obj in resp.get("Contents") or [])
+
+    def _head_size(self, key):
+        """
+        The size of one object, None when there is none by that name.
+
+        For a directory bucket, whose listings are in no order: the exact key
+        may be anywhere among the names that merely begin with it.
+        """
+        try:
+            head = self.client.head_object(Bucket=self.bucket, Key=key)
+        except botocore.exceptions.ClientError as exc:
+            if str((exc.response.get("Error") or {}).get("Code")) in (
+                    "404", "NoSuchKey", "NotFound"):
+                return None
+            raise
+        return int(head.get("ContentLength") or 0)
 
     def _existing_under(self, prefix, targets) -> set:
         """
@@ -527,10 +770,26 @@ class ListingMixin:
         # A bare file key is also a *prefix* of sibling keys that merely share
         # the name (e.g. "a.txt" vs "a.txt.bak"), so match it exactly.
         if key and not str(key).endswith("/"):
-            for k, s in self.get_keys(key):
-                if k == key:
-                    return int(s or 0)
-            return 0
+            # The exact key sorts first under its own prefix, so the first
+            # entry answers; walking on paged through every sibling that
+            # merely starts with the name.
+            def _first():
+                if self.in_directory_bucket():
+                    return self._head_size(key) or 0
+                page = self.client.list_objects_v2(
+                    Bucket=self.bucket, Prefix=key, MaxKeys=1)
+                for obj in page.get("Contents", []) or []:
+                    if obj.get("Key") == key:
+                        return int(obj.get("Size") or 0)
+                return 0
+
+            try:
+                return _first()
+            except Exception as exc:
+                if not self._is_region_error(exc):
+                    raise
+                self.rebind_bucket()
+                return _first()
         total = 0
         for k, s in self.get_keys(key):
             if not k.endswith("/"):
@@ -557,23 +816,50 @@ class ListingMixin:
         # found, and the walk stops at a fixed number of such requests.
         self.last_search_probe_limited = False
         probes = {"n": 0}
+        probe_lock = threading.Lock()
+        probing = bool(wanted_tags or wanted_type)
+
+        def _spend_probe():
+            with probe_lock:
+                if probes["n"] >= self.MAX_SEARCH_PROBES:
+                    return False
+                probes["n"] += 1
+                return True
 
         def _metadata_ok(key):
-            if not wanted_tags and not wanted_type:
+            if not probing:
                 return True
-            if probes["n"] >= self.MAX_SEARCH_PROBES:
-                self.last_search_probe_limited = True
-                return None
             if wanted_type:
-                probes["n"] += 1
+                if not _spend_probe():
+                    return None
                 head = self.client.head_object(Bucket=self.bucket, Key=key)
                 if not content_type_matches(head.get("ContentType"), wanted_type):
                     return False
             if wanted_tags:
-                probes["n"] += 1
+                if not _spend_probe():
+                    return None
                 if not tags_match(self.get_object_tags(key), wanted_tags):
                     return False
             return True
+
+        def _verdicts(candidates):
+            """``_metadata_ok`` for each candidate, in the order given.
+
+            Side by side: each is a round trip, and two thousand of them one
+            after another was minutes of a search that had already found its
+            candidates.
+            """
+            if not probing or len(candidates) <= 1:
+                return [_metadata_ok(c[0]) for c in candidates]
+            out = [None] * len(candidates)
+
+            def _one(pair):
+                index, candidate = pair
+                out[index] = _metadata_ok(candidate[0])
+
+            run_parallel(list(enumerate(candidates)), _one,
+                         self.SEARCH_PROBE_WORKERS, cancel_event=cancel_event)
+            return out
 
         def _fetch():
             res = []
@@ -581,22 +867,29 @@ class ListingMixin:
             for page in paginator.paginate(Bucket=self.bucket, Prefix=prefix or ""):
                 if cancel_event is not None and cancel_event.is_set():
                     raise TransferCancelled("cancelled")
+                candidates = []
                 for obj in page.get("Contents", []) or []:
                     key = obj.get("Key") or ""
                     if not key or key.endswith("/"):
                         continue
                     size = int(obj.get("Size") or 0)
                     modified = obj.get("LastModified")
-                    if not matches(key, size, modified):
-                        continue
-                    verdict = _metadata_ok(key)
-                    if verdict is None:
-                        return res
-                    if not verdict:
-                        continue
-                    res.append((key, size, modified))
-                    if max_results and len(res) >= int(max_results):
-                        return res
+                    if matches(key, size, modified):
+                        candidates.append((key, size, modified))
+                # In groups, so a search that needs ten results does not
+                # probe a whole page of a thousand candidates to find them.
+                step = self.SEARCH_PROBE_WORKERS * 2 if probing else 1000
+                for start in range(0, len(candidates), step):
+                    group = candidates[start:start + step]
+                    for candidate, verdict in zip(group, _verdicts(group)):
+                        if verdict is None:
+                            self.last_search_probe_limited = True
+                            return res
+                        if not verdict:
+                            continue
+                        res.append(candidate)
+                        if max_results and len(res) >= int(max_results):
+                            return res
             return res
 
         try:

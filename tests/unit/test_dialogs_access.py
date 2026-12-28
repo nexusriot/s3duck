@@ -37,6 +37,7 @@ class _DocModel:
             "get_public_access_block": {f: True for f in PUBLIC_ACCESS_FLAGS},
             "get_bucket_logging": {}, "get_bucket_replication": {"rules": []},
             "get_bucket_policy_status": "",
+            "get_object_ownership": "", "list_tiering_configurations": [],
         }
         self.answers.update(overrides)
 

@@ -516,9 +516,14 @@ class MultipartServerSideCopyTests(unittest.TestCase):
         self.m.copy_object("big.bin", "copy.bin")
 
         self.assertEqual(len(c.created), 1, "no multipart upload started")
-        part = Model.copy_part_size(self.HUGE, self.m.multipart_chunksize_bytes)
+        # The server-side part size, not the (much smaller) upload one:
+        # every part is a PUT-priced request and no byte passes through here.
+        part = Model.copy_part_size(self.HUGE, Model.SERVER_COPY_PART_BYTES)
         expected = (self.HUGE + part - 1) // part
         self.assertEqual(len(c.ranges), expected)
+        self.assertLess(
+            expected,
+            self.HUGE // self.m.multipart_chunksize_bytes // 10)
         # Contiguous, inclusive, and stopping at the last byte of the object.
         first, last = c.ranges[0], c.ranges[-1]
         self.assertEqual(first[1], f"bytes=0-{part - 1}")

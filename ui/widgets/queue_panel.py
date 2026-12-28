@@ -88,6 +88,9 @@ class _QEntry:
         self.bytes_total = 0
         # Why a queued job has not started yet ("" when it is about to).
         self.wait_reason = ""
+        # Requests this job sent, by operation, added up across pauses.
+        self.requests = {}
+        self.requests_text = ""
 
 
 class _QueueRow(QWidget):
@@ -107,6 +110,9 @@ class _QueueRow(QWidget):
         "copy_to_profile": "⇆", "move_to_profile": "➜",
         "restore_versions": "⏱",
         "sync_to_profile": "⇅",
+        "set_metadata": "✎", "set_acl": "👥", "set_legal_hold": "⚖",
+        "set_retention": "🔒", "purge_versions": "✕",
+        "download_versions": "⬇",
     }
     _STATUS_COLORS = {
         "queued": "#e4e4e8", "running": "#bbdefb",
@@ -225,6 +231,13 @@ class _QueueRow(QWidget):
         self._why.setToolTip(text)
         self._why.setVisible(bool(text))
         self._status.setToolTip(text)
+
+    def set_requests(self, text: str):
+        """What the job sent, in the place the wait reason had."""
+        if text and self._status.text() != "queued":
+            self._why.setText(text)
+            self._why.setToolTip(f"Requests sent: {text}")
+            self._why.setVisible(True)
 
     def wait_reason(self) -> str:
         return self._why.text()
@@ -372,6 +385,7 @@ class TransferQueuePanel(QWidget):
         row = self._rows.get(entry.entry_id)
         if row is not None:
             row.set_status(entry.status)
+            row.set_requests(getattr(entry, "requests_text", ""))
 
     def set_wait_reason(self, entry_id: int, text: str):
         row = self._rows.get(entry_id)

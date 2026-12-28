@@ -10,7 +10,10 @@ from PyQt6.QtWidgets import (
 )
 from core.locations import build_profile_sync_job
 from core.naming import _human_bytes
-from core.sync_plan import build_sync_plan, summarize_sync_plan
+from core.sync_plan import (
+    build_sync_plan, compare_listed_etags, listed_etag, summarize_sync_plan,
+)
+from ui.dialogs.mfa import unlock_session
 from ui.widgets.profile_picker import ProfilePicker, build_profile_model
 from utils import (
     DialogDismissMixin, FuncWorker, join_qthread, release_worker_on_finish,
@@ -309,6 +312,8 @@ class CrossProfileSyncDialog(QDialog):
             return
 
         other = build_profile_model(profile, bucket)
+        if not unlock_session(self, other):
+            return
         here = self._model.clone_for_worker()
         other_prefix = self.picker.destination_prefix()
         mine_prefix = self._prefix
@@ -317,12 +322,15 @@ class CrossProfileSyncDialog(QDialog):
         pushing = self.direction() == "push"
 
         def _scan(_worker):
-            mine = here.list_tree(mine_prefix)
-            theirs = other.list_tree(other_prefix)
+            mine = here.list_tree(mine_prefix, with_etag=True)
+            theirs = other.list_tree(other_prefix, with_etag=True)
             source, dest = (mine, theirs) if pushing else (theirs, mine)
             return build_sync_plan(
                 source, dest, direction="upload",
-                delete_extra=delete_extra, exclude=excludes)
+                delete_extra=delete_extra, exclude=excludes,
+                # Equal ETags are equal bytes, whichever clock is ahead.
+                content_check=lambda _rel, one, two: compare_listed_etags(
+                    listed_etag(one), listed_etag(two)))
 
         actions, exc = self._mw._run_with_progress("Comparing…", _scan)
         if exc is not None:

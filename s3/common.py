@@ -450,7 +450,10 @@ class _CopySourceReader:
     def read(self, size=-1):
         if self.cancel_event is not None and self.cancel_event.is_set():
             raise TransferCancelled("cancelled")
-        data = self.body.read(size)
+        # "Everything" is said by leaving the size out: some urllib3 releases
+        # take a negative one literally and fail on an empty buffer.
+        everything = size is None or size < 0
+        data = self.body.read() if everything else self.body.read(size)
         if self.cancel_event is not None and self.cancel_event.is_set():
             raise TransferCancelled("cancelled")
         return data
@@ -536,6 +539,83 @@ class _ProgressReader:
 
     def seekable(self):
         return True
+class _FileWindow:
+    """
+    ``length`` bytes of an open file from ``start``, as a request body.
+
+    A part of a multipart upload used to be read whole into memory before
+    it was sent: connections-per-file times the part size, held at once,
+    which at 16 x 512 MiB is more memory than most machines have. This reads
+    the part from the file as the connection asks for it.
+
+    Seekable inside its own bounds only, so the SDK can measure it, rewind
+    it to compute a checksum, and rewind it again to retry. As with
+    _ProgressReader, bytes are charged to the bandwidth ceiling the first
+    time they go past and never again.
+    """
+
+    def __init__(self, handle, start, length, cancel_event=None, limiter=None):
+        self._handle = handle
+        self._start = int(start)
+        self._length = int(length)
+        self._pos = 0
+        self._high = 0
+        self.cancel_event = cancel_event
+        self.limiter = limiter
+
+    def __len__(self):
+        return self._length
+
+    @property
+    def delivered(self) -> int:
+        """How far into the window a read has ever reached."""
+        return self._high
+
+    def read(self, size=-1):
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise TransferCancelled("cancelled")
+        left = self._length - self._pos
+        if size is None or size < 0 or size > left:
+            size = left
+        if size <= 0:
+            return b""
+        self._handle.seek(self._start + self._pos)
+        block = self._handle.read(size)
+        self._pos += len(block)
+        fresh = self._pos - self._high
+        if fresh > 0:
+            self._high = self._pos
+            if self.limiter is not None:
+                self.limiter.consume(fresh)
+        return block
+
+    def seek(self, offset, whence=0):
+        if whence == 0:
+            position = offset
+        elif whence == 1:
+            position = self._pos + offset
+        elif whence == 2:
+            position = self._length + offset
+        else:
+            raise ValueError(f"invalid whence: {whence}")
+        self._pos = max(0, min(int(position), self._length))
+        return self._pos
+
+    def tell(self):
+        return self._pos
+
+    def seekable(self):
+        return True
+
+    def readable(self):
+        return True
+
+    def close(self):
+        # The caller owns the file; an SDK that closes its body must not
+        # take the handle the source check still needs.
+        pass
+
+
 def precondition_failed(exc) -> bool:
     """
     Whether a request was refused because its If-Match (or

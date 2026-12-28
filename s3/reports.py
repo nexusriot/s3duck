@@ -6,9 +6,10 @@ import botocore.exceptions
 
 from core.errors import TransferCancelled
 from core.inventory import (
-    latest_manifest_key, manifest_search_prefix, parse_manifest,
-    read_inventory_file, summarize_configuration,
+    manifest_search_prefix, parse_manifest, read_inventory_file,
+    summarize_configuration,
 )
+from s3.common import run_parallel
 
 # Formats S3 Select reads; the preview offers a query only for these.
 SELECT_FORMATS = {".csv": "csv", ".tsv": "tsv", ".json": "json",
@@ -53,17 +54,45 @@ class ReportsMixin:
                 return out
             token = resp.get("NextContinuationToken")
 
+    # Inventory data files fetched at once. Each is held whole while it is
+    # unpacked, so this is a memory bound as much as a connection count.
+    INVENTORY_FETCH_WORKERS = 4
+
     def find_latest_inventory(self, config) -> str:
         """The newest manifest key a configuration has delivered, or ""."""
         bucket = config.get("destination_bucket") or ""
         if not bucket:
             return ""
         prefix = manifest_search_prefix(config, self.bucket)
-        keys = []
+        # One folder per delivery, not one key per file ever delivered: a
+        # daily report kept for a year is 365 folders in a single page, where
+        # listing the keys under them pages through every manifest, checksum
+        # and hive symlink since the configuration was made.
+        folders = []
         paginator = self.client.get_paginator("list_objects_v2")
-        for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
-            keys.extend(o["Key"] for o in page.get("Contents") or [])
-        return latest_manifest_key(keys)
+        for page in paginator.paginate(
+                Bucket=bucket, Prefix=prefix, Delimiter="/"):
+            for entry in page.get("CommonPrefixes") or []:
+                folder = str(entry.get("Prefix") or "")
+                # The date folders are ISO-like (2026-10-27T01-00Z) and sort
+                # as text; "data/" and the "hive/" symlink tree sit beside
+                # them and hold no manifest.
+                if folder[len(prefix):][:1].isdigit():
+                    folders.append(folder)
+        for folder in sorted(folders, reverse=True):
+            key = folder + "manifest.json"
+            # The manifest is written last, so the newest folder can exist a
+            # moment before its report is complete; the one before it is then
+            # still the latest that can be read.
+            try:
+                self.client.head_object(Bucket=bucket, Key=key)
+            except botocore.exceptions.ClientError as exc:
+                code = str(exc.response.get("Error", {}).get("Code", ""))
+                if code in ("404", "NoSuchKey", "NotFound"):
+                    continue
+                raise
+            return key
+        return ""
 
     def load_inventory(self, bucket, manifest_key, cancel_event=None,
                        log_fn=None) -> dict:
@@ -75,15 +104,27 @@ class ReportsMixin:
             raise ValueError(
                 f"This report is {manifest['format'] or 'in an unknown format'}"
                 "; only CSV inventory reports can be read here.")
-        rows = []
-        for index, key in enumerate(manifest["files"], 1):
-            if cancel_event is not None and cancel_event.is_set():
-                raise TransferCancelled("cancelled")
+        files = list(manifest["files"])
+        client = self.client
+        # Each file's rows land in its own slot, so the report reads in the
+        # manifest's order however the downloads finish.
+        parts = [None] * len(files)
+
+        def _fetch(item):
+            index, key = item
             if log_fn:
-                log_fn(f"inventory file {index}/{len(manifest['files'])}: {key}")
-            data = self.client.get_object(Bucket=bucket, Key=key)["Body"].read()
-            rows.extend(read_inventory_file(
-                data, manifest["schema"], gzipped=key.endswith(".gz")))
+                log_fn(f"inventory file {index + 1}/{len(files)}: {key}")
+            data = client.get_object(Bucket=bucket, Key=key)["Body"].read()
+            parts[index] = read_inventory_file(
+                data, manifest["schema"], gzipped=key.endswith(".gz"))
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise TransferCancelled("cancelled")
+        run_parallel(list(enumerate(files)), _fetch,
+                     self.INVENTORY_FETCH_WORKERS, cancel_event=cancel_event)
+        rows = []
+        for part in parts:
+            rows.extend(part or [])
         return {"manifest": manifest, "rows": rows}
 
     def select_object(self, key, sql, input_format="csv", csv_header=True,

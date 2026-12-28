@@ -23,6 +23,10 @@ The full feature list, with the details and the reasons behind them.
 - **Temporary credentials** — session-token support for STS / SSO / assumed-role / MFA keys, with one-click import of any profile from `~/.aws/credentials`
 - **Credential expiry** — a temporary key's lifetime is stored with the profile, badged in the launcher (`[expires in 12m]` / `[expired]`), counted down in the status bar, and checked before a transfer starts instead of failing half way through it
 - **Credential refresh** (Tools → Refresh credentials, or the launcher's context menu) — mints a new session from the profile's `credential_process` (the AWS SDKs' own SSO / assume-role mechanism) or by re-reading the `~/.aws` profile it was imported from, without reconnecting or losing the current listing. A profile whose keys have lapsed is refreshed automatically when you open it
+- **Automatic renewal** — keys that can be renewed (a `credential_process`, temporary `~/.aws` keys, an assumed role) are renewed ahead of expiry, or once for all threads when the service answers that they expired, and the refused request is signed again. Running jobs carry on, down to the next part of a multipart upload. A presigned link still dies with the session that signed it
+- **Assume role and MFA** — a profile can name a role ARN (with external ID, session name and duration) and an MFA device; the session is started on top of the profile's own keys, and only those are ever stored. A one-time code is asked for in the window, and a running job waits up to 15 minutes for it; `s3duck-cli` asks on a terminal and refuses without one
+- **CloudFront invalidation** — a profile that names a distribution has the paths its jobs, edits and CLI runs changed cleared from the cache, coalesced and folded into at most 10 paths; a failure is logged and never fails the job. By hand too (Tools → Invalidate CDN cache…)
+- **Access points and S3 Express** — an access point ARN or alias, or a directory bucket name, works wherever a bucket name does on AWS: the profile, Go to location, `s3://` links and the CLI. What such a location cannot do is refused with the reason. An access point does not say which bucket it fronts, so a move or a sync through one is refused where the keys overlap
 - **Credential storage** (launcher context menu → Credential storage…) — the key that protects saved credentials can live in the settings file (the default, and the historical behaviour), in the OS secret store via `keyring`, or sealed under a passphrase you enter once per launch; switching re-homes the same key so stored profiles stay readable
 - **Icons that survive a minimal Qt** — the toolbar prefers your desktop icon theme, but falls back to bundled art whenever the theme has no entry *or* paints nothing visible; each bundled SVG has a PNG twin, so icons still appear on a Qt build without the SVG plugin (Debian/Mint's `python3-pyqt6` ships none). Run `python3 tools/icon_report.py` to see what your desktop resolves
 - **Per-profile accent colour** — mark a profile with a colour; the launcher row and the open window both carry it, so prod is distinguishable from dev at a glance
@@ -53,14 +57,22 @@ The full feature list, with the details and the reasons behind them.
 - **Checksum verification** — optionally compare each downloaded file against the object's stored digest and fail the transfer on a mismatch, for every file of a whole-folder download as much as for a single object. A multipart object is settled by asking the service for its real part boundaries (`GetObjectAttributes`) and rebuilding the composite digest from them, so "multipart, not comparable" is now the exception rather than the rule; where a backend does not implement that call, verification still degrades to reporting the object as not comparable rather than failing it (the end-to-end suite calls it against MinIO and prints how many parts came back, but passes either way)
 - **Parallel transfers** — configurable number of files moving at once *and* multipart connections within each file; applies to uploads, downloads (including whole prefixes) and sync
 - **Jobs side by side** — the queue runs up to *Jobs run at once* (Transfer settings, default 2, at most 8) jobs together, so a quick rename no longer waits behind a 50 GB upload. Each job declares the key prefixes and local paths it reads and writes (`core/job_footprint.py`), and two jobs overlap only when neither writes what the other touches; a job that would see another's effects keeps its queue order exactly as before. A job the planner cannot describe — a cross-profile copy, an unfamiliar row shape — runs alone. The status bar sums every running job into one bar. A waiting row says **why** it waits — the job it shares a prefix or local path with ("waits for “Upload 3 item(s)” — both touch bkt/logs/"), a job that must run alone, or a full set of slots — and its right-click menu reorders the queue: **Run next**, Move up, Move down, Move to end. Order decides which of two conflicting jobs goes first and who gets the next free slot, and a restored queue comes back in the order you left it
-- **Transfer settings** — jobs run at once, files in flight, connections per file, bandwidth limit, multipart part size and threshold, resumable uploads, automatic retry of transient failures, the per-listing entry limit, the session log file, Content-Type detection with its override table, the upload rules by destination, download verification, completion notifications, plus the storage class, checksum and server-side encryption (SSE-S3 / SSE-KMS) applied to uploads — all persisted across sessions and shared by every profile
+- **Transfer settings** — jobs run at once, files in flight, connections per file, bandwidth limit, storing modification times in metadata, folder objects for empty folders only, keeping per-object encryption on copy (per profile), side-by-side folder walks, throttle-aware pacing, multipart part size and threshold, resumable uploads, automatic retry of transient failures, the per-listing entry limit, the session log file, Content-Type detection with its override table, the upload rules by destination, download verification, completion notifications, plus the storage class, checksum and server-side encryption (SSE-S3 / SSE-KMS) applied to uploads — all persisted across sessions and shared by every profile
 - **Overwrite protection** — uploads (dialog, folder upload, drag-in and the dual pane's `F5`), downloads (single files *and* whole folders), copies, moves, renames and pastes all detect existing destinations and offer Skip / Overwrite / Cancel. For uploads the answer is then *enforced by the service*: unless you chose Overwrite, every write carries an `If-None-Match` precondition, so an object that appears after the check — the gap a check-then-write always leaves — is refused and reported as skipped instead of being replaced. A backend without conditional writes — or an installed boto3 too old to send the header, which is what a distribution package often pins — degrades to the old check-then-write and says so in the log. The answer travels with the job, so a retry — an automatic one included — and a re-run from history keep it instead of overwriting on the second attempt
 - **Sync with a local folder** (`Ctrl+E`) — compare a directory against a prefix in either direction, review a dry-run plan (upload / download / delete / skip with a reason per file), then run it through the queue; supports exclude globs (`*.tmp`, `node_modules/`; quote a name with spaces, `"My Documents/"`, and brackets without a wildcard are taken literally) and optionally deleting extras at the destination
 - **Two-way sync** ("Both ways" in the Sync dialog) — copies what changed on either side to the other and propagates deletions, using a small state file per folder/prefix pair (`~/.config/s3duck/two_way/`) written after successful runs, so "missing here" can be told apart as "new there" or "deleted here". A file changed on both sides — or changed on one and deleted on the other — is a **conflict**: listed, never overwritten, and resolved per file with Keep local / Keep bucket. The first run never deletes anything; a file on both sides with no history is settled by its MD5 where the ETag allows it, and is a conflict otherwise. Failed, cancelled, paused or rejected runs keep the previous history, and excluded or unplanned paths are not marked synchronized
 - **Transfer queue** — queued jobs with per-row progress, cancel, and retry for failed or cancelled entries; "Retry failed" re-queues every failure at once, and a job the service itself asked us to repeat (throttling, 5xx, a dropped connection) is retried once automatically. A retry runs in the bucket and profile the job was made in, not whichever one is open by then. **Pause / resume** (`⏸` / `▶` per row, or Pause all / Resume all) parks a job without losing what it did: the rows the worker finished are dropped from the resumed job, and the file in flight picks up from its resume record (multipart upload parts or a `.s3duckpart`)
 - **The queue survives a restart** — every unfinished job (queued, running or paused) is written down as it changes, so closing the window or a crash loses nothing — the rows a running job has finished are written down every couple of seconds as well, so after a crash a restored 10 000-file upload continues where it was rather than at file one; the next launch of the same profile offers the last session's work in a bar above the queue (Restore / Discard), never restarting it unasked. The saved jobs stay saved until you answer the bar, whatever this session queues meanwhile. A job queued against a connection that has since changed (endpoint, region, or the access key of a profile with fixed keys — a credential_process or `~/.aws` profile keeps its jobs across new session keys) is not offered; a job queued under an SSE-C key comes back paused and resumes only once the same key is set again; and a profile switch keeps its paused jobs with the profile they belong to (one too large to save stays in the queue instead)
 - **Transfer history** — a persisted log of past jobs (when, what, bytes, outcome) with one-click re-run for small jobs, from the queue panel. A re-run goes to the bucket the job ran in and is refused under another profile; a sync is never replayed, because its plan was worked out from both sides as they were then — open Sync again for a fresh comparison
-- **Bandwidth limit** — optional ceiling on total transfer throughput, shared across every parallel file and chunk
+- **Versions and deleted objects** (Tools → Versions and deleted objects…) — a window of its own over a prefix, one level at a time or with subfolders, showing every old version and delete marker; a multi-selection can be downloaded, restored (undeleting included) or permanently deleted. Separate from the listing on purpose: every listing action means the *current* object. A purge names a version ID in every request, re-checks a "null" version first in case it was replaced since, needs the word DELETE typed, and is never kept across a restart or replayed from history
+- **Bulk metadata** (Tools → Edit selection) — set or remove Cache-Control, Content-Disposition, Content-Encoding, Content-Language, Expires, Content-Type and user metadata across files and folders. Each object is rewritten from its own HEAD, so what the edit does not name stays, and one that is already as asked is not rewritten; archived objects are skipped and counted. As with the single-object editor, a rewrite does not carry the object's ACL or Object Lock settings
+- **Bulk ACL, legal hold and retention** (Tools → Edit selection) — the selection is counted before you confirm. A public ACL needs a tick, COMPLIANCE has to be typed because nobody can undo it, and governance is bypassed only when ticked. A refusal that would hit every object ends the job; one about a single key is listed at the end
+- **Filtered uploads and downloads** (Tools → Upload folder with filter…, Tools → Download with filter…) — ordered `+ pattern` / `- pattern` rules where the last match wins, plus size and age limits. The filter is applied before the job is queued, so pausing, restarting or running it again cannot forget it
+- **Batch job offer** — tagging, restoring or re-classing more than about 50,000 objects on AWS offers S3 Batch Operations with the form filled in. It saves time, not money, and the offer says so; counting stops at the threshold, and a smaller folder's listing is handed to the ordinary job
+- **Bandwidth limit** — optional ceiling on total transfer throughput, shared across every parallel file and chunk. A **schedule** of windows of the day (`09:00-18:00 = 500`, `22:00-06:00 = 0`) replaces it inside each window; the window checks the clock every half minute and the change reaches transfers already running
+- **Requests and their cost** — every job shows the requests it sent (LIST, PUT/COPY/POST, GET/HEAD, DELETE) in its queue row and in the history, with an estimate at list prices on an AWS endpoint; the sync preview says roughly how many a plan will send before it runs, and a session total is broken down by operation (Tools → Requests this session…). Jobs running side by side are counted apart although they share one client (`core/request_meter.py`)
+- **Sync by content** — the Sync dialog's *Compare contents (checksum)* settles same-size files on their ETag instead of the clocks. Without it, a file that only looks newer because the last sync wrote it is still checked against the ETag before it is sent again, so switching the direction of a sync transfers nothing that has not changed. An SSE-KMS or SSE-C object, or a multipart one of unknown part size, cannot be compared and is transferred
+- **Share links for a selection** (context menu → Share link… on a multi-selection, or Tools → Share links for selection…) — one presigned download link per selected file with a common expiry, copied to the clipboard one per line or saved as CSV (`key, url, expires_utc`); signing is local and costs no requests
 - **Completion notifications** — a desktop notification when the queue drains while the window is in the background (toggle in Transfer settings)
 - **Delete** — objects and folder prefixes (recursive, batched 1000 keys per call, and cancellable inside the walk rather than only between selected rows); confirmation shows the scanned object count and total size; recursive bucket delete also purges noncurrent versions, delete markers and in-flight uploads
 - **Undo delete** (`Ctrl+Z`) — on a versioning-enabled bucket a delete only writes a delete marker, so the last delete can be rolled back by removing the markers *that delete* wrote — anything deleted from the same folder earlier stays deleted. A delete made while versioning was suspended removed the object outright and is reported as not restorable
@@ -85,7 +97,7 @@ The full feature list, with the details and the reasons behind them.
 - **Glacier restore** — initiate a restore of archived objects (single, multi-select, or whole prefixes) with a chosen retrieval tier and retention window, queued like other transfers; restore status shown in properties
 - **Bulk tagging** — add, overwrite or strip tags across a whole selection, expanding folders to every object beneath them
 - **Edit metadata** — set `Content-Type`, `Cache-Control`, `Content-Disposition`, `Content-Encoding`, and custom `x-amz-meta-*` user metadata
-- **Object properties** — key, size, ETag, storage class, restore status, Object Lock retention and legal hold (probed in the background, since most buckets have none), encryption at rest (SSE-S3, SSE-KMS or SSE-C with the key's MD5), replication status, and public URL
+- **Object properties** — key, size, ETag, storage class, Intelligent-Tiering archive tier, restore status, Object Lock retention and legal hold (probed in the background, since most buckets have none), encryption at rest (SSE-S3, SSE-KMS or SSE-C with the key's MD5), replication status, and public URL
 - **Object Lock retention** ("Retention…" on a file) — set GOVERNANCE or COMPLIANCE retention and its date. Shortening GOVERNANCE retention is offered only with the explicit governance bypass, a COMPLIANCE date can only move later, and choosing COMPLIANCE at all needs an "I understand" tick, because nothing — the account root included — can undo it before the date
 - **Permissions (ACL)** (on a file, and Bucket settings → Access → Bucket ACL…) — view and edit grants to canonical users, email addresses and the public groups; saving asks first when a grant goes to everyone or the owner would lose FULL_CONTROL, and a bucket whose Object Ownership disables ACLs is explained rather than reported as a bare error
 - **Customer-provided encryption (SSE-C)** (Tools → Customer encryption key, SSE-C) — generate or paste a 256-bit key and every read and write in the window uses it, uploads, ranged downloads, copies, previews and S3 Select alike; the title bar says `[SSE-C]`. Share links and upload forms are refused while a key is set, because the key would be signed into the link and the recipient would have to send it. The key is held in memory only and cleared by a profile switch
@@ -110,15 +122,17 @@ The full feature list, with the details and the reasons behind them.
 - **Listing summary** — folder/file counts and total size of the current listing in the status bar
 - **Keyboard shortcuts** (`Ctrl+/`) — a reference table built from the window's QActions plus a hand-kept list of the keys that have no QAction (`core/commands.py`), since plain letters are reserved for type-to-search. Besides the ones named above: `Ctrl+D` download, `Ctrl+U` upload, `Ctrl+N` or `Insert` create a bucket or folder, `Del` delete, `Ctrl+S` bucket usage, `Ctrl+Q` show or hide the transfer queue, `Alt+↑` or `Backspace` up one level, `Alt+Home` or `Home` back to the bucket list, `Ctrl+Shift+Tab` previous tab, `Esc` clears the quick filter (a second press cancels transfers), and `F1` in the listing opens About
 - **Theme** — Light, Dark, or system-default appearance, remembered across sessions
-- **Duplicate finder** (Tools → Find duplicates, `Ctrl+Shift+D`) — group objects holding identical content by size + ETag at the cost of a listing, showing reclaimable space; select all-but-newest/oldest and delete the redundant copies. Objects whose ETags cannot settle the question (multipart vs single-part) are listed separately and never auto-selected — "Confirm candidates" then settles them from each object's stored digests, without downloading either copy, where the backend can supply one
-- **Bucket usage stats** — total size and object count, breakdown by file category with a pie chart, top folder groups, a storage-class breakdown and the largest objects. Calculated explicitly with the usage action; moving the selection never starts a scan
+- **Duplicate finder** (Tools → Find duplicates, `Ctrl+Shift+D`) — group objects holding identical content by size + ETag at the cost of a listing, showing reclaimable space; select all-but-newest/oldest and delete the redundant copies. Objects whose ETags cannot settle the question (multipart vs single-part) are listed separately and never auto-selected — "Confirm candidates" then settles them from each object's stored digests, without downloading either copy, where the backend can supply one. It can read an S3 Inventory report instead of listing; then nothing is deleted before a live HEAD of the object *and* of a copy being kept, because the report is up to a week old
+- **Bucket usage stats** — total size and object count, breakdown by file category with a pie chart, top folder groups, a storage-class breakdown and the largest objects. Calculated explicitly with the usage action; moving the selection never starts a scan. On AWS a whole bucket's totals come from CloudWatch first, for no listing at all (a daily figure, dated in the dialog; needs `cloudwatch:GetMetricData`), and the full breakdown can be read from an inventory report or by scanning. Report rows never enter the listing cache the other tools share
 - **Inventory report** (Tools → Inventory report…) — read the bucket's latest S3 Inventory report (CSV) instead of listing it: totals and storage classes by prefix, plus confirmed duplicates when the report carries ETags. A handful of GETs instead of a listing of a hundred million objects, at the price of being up to a day or a week old, which the dialog says
 - **S3 Batch Operations** (Tools → Batch operations…, Tools → Batch jobs…, AWS only) — hand S3 a change across millions of objects and let it do the work server-side: replace or delete tags, restore from Glacier/Deep Archive, change storage class, or copy to another bucket or prefix. The objects come from a prefix (S3 builds the list, optionally only Glacier/Deep Archive or one class), the latest inventory report, or a CSV manifest. Jobs are created waiting for confirmation, so nothing changes until S3 has counted the objects and you press Run in the job monitor, which also cancels, re-prioritises and shows each job's failures and report location. The dialog writes the IAM trust and permission policy the job's role needs, scoped to exactly the buckets involved
-- **Command line** (`s3duck-cli`) — `ls`, `cp` and `sync` with the app's saved profiles (or `--endpoint` and environment keys), the same sync planner and the same path-traversal guard; this is how a sync runs at 02:00 with the app closed: a crontab line
-- **Size explorer** (Tools → Size explorer…) — a treemap of the bucket by prefix, drilling down on a click. Area is the only encoding that makes a 400 GB folder look like one, which a breakdown by file category cannot
+- **Command line** (`s3duck-cli`) — `ls`, `cp`, `mv`, `rm`, `sync`, `du` and `presign` with the app's saved profiles (or `--endpoint` and environment keys), the same sync planner and the same path-traversal guard; this is how a sync runs at 02:00 with the app closed: a crontab line. A saved profile brings the Transfer settings with it — files at once, connections per file, part size, storage class, encryption, checksum, upload rules, bandwidth limit, download verification (`core/transfer_settings.py`) — so an upload from cron lands the way the same file dragged into the window would. Sources take wildcards (`s3://b/logs/*.gz`) and ordered `--include` / `--exclude` rules where the last match wins; `cp`, `mv` and `sync` between two `s3://` locations of the profile are server-side copies; `sync --checksum` compares content by ETag instead of modification time and transfers whatever an ETag cannot vouch for; `rm` asks first, and refuses without `--force` when there is no terminal to ask on
+- **Size explorer** (Tools → Size explorer…) — a treemap of the bucket by prefix, drilling down on a click. Area is the only encoding that makes a 400 GB folder look like one, which a breakdown by file category cannot. "From inventory report…" draws it without listing the bucket
+- **Encrypted vault** (Tools → Encrypted vault…) — a prefix whose names and contents are encrypted on this machine in rclone's `crypt` format (scrypt, EME-AES-256 names, XSalsa20-Poly1305 bodies), so an rclone remote with the same password reads it and the other way round. Uploads stream, a download appears only once every block has authenticated, and a password or option that does not fit what is already there cannot write. The password is never stored, and a lost one cannot be recovered. Deleting is permanent and bypasses `.trash/`. Needs PyNaCl (optional)
+- **Access logs** (Tools → Access logs…) — the server access log records of the open bucket for a window of time, filtered by text, status and operation, and saved as CSV. Finds the files in the configured logging target, in the simple and both partitioned layouts, starting the listing at the window by the time in the file name. Reads at most 1,000 files, 64 MB and 50,000 names, and says so when a cap is reached
 - **Integrity manifest** (Tools → Export manifest…, then Tools → Verify against manifest…) — record what a prefix holds as a CSV, then later ask what has gone missing, been added, or changed. Both directions cost one listing, so it is affordable on a bucket you would never hash
 - **Cost estimate** — on an AWS endpoint the usage report also prices the storage per class and shows what the STANDARD bytes would cost in IA, Glacier IR or Deep Archive, with the minimum-duration catch spelled out beside each one (storage only, us-east-1 list price)
-- **Bucket settings** (Tools → Bucket settings…) — lifecycle rules with a real editor (transitions, expiration, noncurrent versions, aborting incomplete uploads), the CORS document, the bucket policy (read-only until you tick "Allow editing", and JSON-checked before it is sent), default encryption, the bucket's own tags, static-website hosting, transfer acceleration, a read-only view of the event notifications, **Block Public Access** (all four flags, or removing the bucket-level setting), **server access logging**, a read-only view of the **replication** rules, and Object Lock state — all read in one background pass. The policy tab's **Insert template…** merges a reviewed statement (make a prefix publicly readable, allow another AWS account, refuse plain HTTP) into the document by `Sid` instead of handing you a blank box. A rule filtered by tag or object size is listed and summarized but not editable here, because rebuilding it from the prefix form would silently widen it
+- **Bucket settings** (Tools → Bucket settings…) — lifecycle rules with a real editor (transitions, expiration, noncurrent versions, aborting incomplete uploads), the CORS document, the bucket policy (read-only until you tick "Allow editing", and JSON-checked before it is sent), default encryption, the bucket's own tags, static-website hosting, transfer acceleration, **Object Ownership**, **Intelligent-Tiering archive tiers** (each configuration is its own document, so saving one leaves the others alone), a read-only view of the event notifications, **Block Public Access** (all four flags, or removing the bucket-level setting), **server access logging**, a read-only view of the **replication** rules, and Object Lock state — all read in one background pass. The policy tab's **Insert template…** merges a reviewed statement (make a prefix publicly readable, allow another AWS account, refuse plain HTTP) into the document by `Sid` instead of handing you a blank box. A rule filtered by tag or object size is listed and summarized but not editable here, because rebuilding it from the prefix form would silently widen it. **Preview…** counts what a rule would delete or move now and later, before it is saved: it follows S3's timing (ages rounded up to midnight UTC, old versions aged from their replacement, the 128 KB transition minimum) and lists what a listing cannot tell it, such as Object Lock
 - **Runtime profile switch** — switch S3 accounts without restarting the app
 - **Cached bucket bindings** — the proven endpoint/region/addressing combination per bucket is remembered, so reopening an off-region bucket skips the probe round trips
 - **Automatic region/endpoint detection** — when an operation fails due to a region or endpoint mismatch the app probes the server for the correct region, rebuilds the client, and retries transparently; applies to bucket open, listing, upload, download, and delete
@@ -135,7 +149,7 @@ s3duck/
 ├── s3duck-cli           Installed launcher for s3duck_cli.py
 ├── s3duck.py            Entry point — QApplication bootstrap, command line,
 │                        Profiles dialog
-├── s3duck_cli.py        s3duck-cli — ls / cp / sync without a window, for cron
+├── s3duck_cli.py        s3duck-cli — ls / cp / mv / rm / sync / du / presign, for cron
 ├── main_window.py       MainWindow itself — assembly, actions, the operations
 │                        that are not any one mixin's
 ├── model.py             The S3 front door — a facade over the s3/ mixins
@@ -160,6 +174,7 @@ s3duck/
 │   ├── pricing.py       Storage cost estimate, colder-class options
 │   ├── lifecycle.py     Lifecycle rule read / summarise / build
 │   ├── upload_rules.py  Per-pattern upload settings, content-type overrides
+│   ├── transfer_settings.py  The saved Transfer settings, read and applied to a model
 │   ├── sync_plan.py     Tree comparison and the plan it produces
 │   ├── manifest.py      Manifest write, parse and verify
 │   ├── dedup.py         Duplicate grouping and redundant-key selection
@@ -180,15 +195,36 @@ s3duck/
 │   ├── policy_templates.py  Reviewed bucket-policy statements, merged by Sid
 │   ├── replication.py   Replication rules, summarised
 │   ├── trash.py         The .trash/ convention: delete as a move, and back
+│   ├── bandwidth_schedule.py  Bandwidth limits by time of day
+│   ├── share_links.py   Links for a selection as clipboard text or CSV
 │   ├── inventory.py     S3 Inventory manifests and CSV reports
 │   ├── batch_ops.py     S3 Batch Operations: a job as CreateJob, its IAM policy, its status
 │   ├── point_in_time.py What restoring a prefix to a moment changes
 │   ├── two_way.py       Two-way sync planning and its state file
+│   ├── request_meter.py Requests counted by kind, and what they cost
+│   ├── listing_patch.py A finished job applied to the cached listing
+│   ├── transfer_filter.py  Include/exclude, size and age rules for a transfer
+│   ├── bulk_edit.py     What a bulk metadata/ACL/hold/retention edit changes
+│   ├── object_versions.py  Version rows, and what purging them leaves
+│   ├── batch_offer.py   When a bulk job is worth handing to S3 Batch Operations
+│   ├── bucket_metrics.py  Bucket totals out of CloudWatch answers
+│   ├── report_source.py Choosing an inventory report; settling a stale selection
+│   ├── lifecycle_preview.py  What a lifecycle rule would hit
+│   ├── tiering.py       Archive tier configurations, Object Ownership wording
+│   ├── access_log.py    Server access log names, lines, filters and CSV
+│   ├── credentials.py   Assumed-role settings, expiry windows, STS endpoints
+│   ├── bucket_names.py  Bucket, access point or directory bucket: what a name is
+│   ├── cdn.py           Changed keys as CloudFront invalidation paths
+│   ├── vault.py         The rclone crypt format: keys, names, bodies
+│   ├── vault_check.py   Whether a password and options fit a vault
 │   └── qr.py            QR code encoder for presigned links
 │
 ├── s3/                  The boto3 layer — Model's mixins
 │   ├── common.py        What the pieces share: checksum table, progress, limiter
 │   ├── binding.py       Client, addressing style, region probing and re-binding
+│   ├── credentials.py   Keys that renew themselves under running jobs
+│   ├── locations.py     Client hooks for access points and directory buckets
+│   ├── cdn.py           The CloudFront invalidation request
 │   ├── listing.py       Reading a bucket or a prefix
 │   ├── upload.py        Multipart, resume, and the rules that shape a PUT
 │   ├── download.py      Getting bytes out, and proving they arrived intact
@@ -199,6 +235,11 @@ s3duck/
 │   ├── access.py        ACLs, Block Public Access, logging, replication,
 │   │                    retention, presigned POST
 │   ├── reports.py       Inventory reports and S3 Select
+│   ├── insights.py      CloudWatch totals, report scans, lifecycle preview
+│   ├── storage_rules.py Object Ownership and Intelligent-Tiering configurations
+│   ├── access_logs.py   Finding and reading server access logs
+│   ├── bulk.py          Bulk object edits and permanent version deletes
+│   ├── vault.py         Encrypting uploads and decrypting downloads
 │   └── batch.py         S3 Batch Operations over s3control, account ID from STS
 │
 ├── workers/             QObjects that run on a QThread, talking by signal only
@@ -213,10 +254,12 @@ s3duck/
 │   │                    navigation, history, tabs, transfers, quickfind,
 │   │                    bookmarks, watch, usage, credentials, access,
 │   │                    trash, reports, external_edit, two_way,
-│   │                    thumbnails, point_in_time, batch
+│   │                    thumbnails, point_in_time, batch, bulk_edit,
+│   │                    version_browser, filtered_transfers, access_logs,
+│   │                    vault, cdn
 │   ├── widgets/         Listing view, charts, breadcrumb, second pane, queue
 │   │                    panel, profile picker, highlighters, click guard
-│   └── dialogs/         Dialogs grouped by area (22 modules, 42 dialogs)
+│   └── dialogs/         Dialogs grouped by area (34 modules, 64 dialogs)
 ├── diagnostics.py       Qt plugin / icon / library report (Tools → Diagnostics)
 ├── utils.py             Shared helpers — Crypto and CredentialStore, Qt thread
 │                        plumbing, ~/.aws parsing, credential expiry, local tree scan
@@ -319,7 +362,7 @@ s3duck/
 | `PointInTimeDialog` | ui/dialogs/point_in_time.py | Restore a prefix to a moment: plan preview, then the queue |
 | `ThumbnailGrid` | ui/widgets/thumbnails.py | Icon-mode view sharing the listing's model and selection |
 | `ThumbnailLoader` | ui/widgets/thumbnails.py | Background thumbnail fetches, dropped when the folder changes |
-| `Cli` | s3duck_cli.py | The command-line tool's ls / cp / sync |
+| `Cli` | s3duck_cli.py | The command-line tool's ls / cp / mv / rm / sync / du / presign |
 | `PieWidget` | ui/widgets/charts.py | Custom `QPainter` pie chart for usage breakdown |
 | `Model` | model.py + s3/ | The one front door to boto3. The class itself keeps only construction, the read-only write guard, the three throughput setters and `get_os_family`; every call that touches a bucket lives in an s3/ mixin — `binding.py` probes addressing styles and auto-corrects region mid-session, `object_admin.py` supplies the part boundaries that make a multipart object verifiable |
 | `job_runner` | workers/transfer.py | The contract every background operation shares: cancellation is not a failure, a real failure is reported three ways, and `finished` always fires — it is what releases the thread and re-enables the toolbar |
@@ -350,9 +393,21 @@ s3duck/
 | `MetadataDialog` | ui/dialogs/tags.py | Edit Content-Type / caching headers and custom user metadata |
 | `SearchDialog` | ui/dialogs/search.py | Recursive key search over a bucket/prefix; results are multi-select and feed the transfer queue |
 | `PresignedLinkDialog` | ui/dialogs/presigned.py | Generate GET/PUT presigned links with a configurable expiry |
+| `ShareLinksDialog` | ui/dialogs/share_links.py | Presigned download links for every selected file, to the clipboard or a CSV |
+| `BulkMetadataDialog`, `BulkAclDialog`, `BulkLegalHoldDialog`, `BulkRetentionDialog` | ui/dialogs/bulk_edit.py | One edit for a whole selection, counted before it is confirmed |
+| `TransferFilterDialog` | ui/dialogs/transfer_filter.py | Name, size and age rules for an upload or download |
+| `TypedConfirmDialog` | ui/dialogs/typed_confirm.py | A confirmation that has to be typed, for what cannot be undone |
+| `VersionBrowserDialog` | ui/dialogs/version_browser.py | Old versions and delete markers under a prefix: download, restore, delete for good |
+| `LifecyclePreviewDialog` | ui/dialogs/lifecycle_preview.py | What a lifecycle rule would delete or move, and what the count leaves out |
+| `TieringDialog` | ui/dialogs/tiering.py | One Intelligent-Tiering archive configuration |
+| `AccessLogDialog` | ui/dialogs/access_logs.py | The bucket's access log records for a window of time |
+| `MfaCodeDialog` | ui/dialogs/mfa.py | The one-time code that starts an MFA session |
+| `CdnInvalidateDialog` | ui/dialogs/cdn.py | Paths to clear from CloudFront by hand |
+| `CredentialSource` | s3/credentials.py | The renewable keys of one profile, shared by every client; botocore reads it at signing time |
+| `VaultDialog` | ui/dialogs/vault.py | Unlock, browse, upload to and download from an encrypted vault |
 | `Breadcrumb` | ui/widgets/breadcrumb.py | Clickable path bar for jumping to parent prefixes |
 | `apply_theme` | theme.py | Light / Dark / system palette switching |
-| `SettingsWindow` | settings.py | Profile form — name, URL, region, bucket, keys, session expiry, credential process, public base URL, requester-pays, HTTP proxy, CA bundle and the safety flags |
+| `SettingsWindow` | settings.py | Profile form — name, URL, region, bucket, keys, session expiry, credential process, public base URL, requester-pays, HTTP proxy, CA bundle, assumed role and MFA device, CloudFront distribution and the safety flags |
 | `PropertiesWindow` | properties_window.py | Object metadata: key, size, ETag, storage class, restore status, Object Lock state (probed off-thread), public URL |
 | `ProfileSwitchWindow` | profile_switcher.py | Runtime profile switch without app restart |
 
@@ -448,6 +503,12 @@ Switching modes re-homes the same key, so stored profiles stay readable; the
 new home is written before the old one is cleared. Temporary credentials also
 carry their expiry, which the launcher badges and "Refresh credentials"
 renews from the profile's `credential_process` or its `~/.aws` profile.
+
+Renewable keys live in one `CredentialSource` per profile. Renewal is
+single-flight by a generation number: of twenty parts refused at once the
+first renews and the rest find the number has moved on. No client is rebuilt.
+A role's or MFA session is never written down. A worker that needs a one-time
+code signals the window and waits; it never prompts itself.
 
 ### Files the app writes
 
@@ -558,6 +619,10 @@ What the model suite covers, a module at a time (`tests/e2e/`):
 | `test_bucket_admin.py` | *Writing* lifecycle rules, policies and tags — and that CORS, website hosting and encryption are refused with something the dialog can show |
 | `test_object_lock.py` | Legal holds: that the server refuses the delete, and that a held version survives the delete marker written over it |
 | `test_versions.py` | Fetching one version, promoting an old one, deleting a single version, delete markers |
+| `test_bulk_edits.py` | A metadata edit leaving what it does not name, a purge removing only the versions named, a replaced "null" version left alone, governance bypass, a held version kept |
+| `test_admin_insights.py` | A lifecycle preview against real version order and across a page boundary, the live re-check of a stale report, access logs read by window in the simple and partitioned layouts |
+| `test_credentials.py` | An assumed role signing requests, and keys that die in the middle of a multipart upload being replaced without failing it |
+| `test_vault.py` | Encrypted bodies whole and in parts, a broken-off download resumed, damage and a wrong password leaving no file |
 | `test_copy_safety.py` | Multipart source changes, stale listed sizes, streaming cancellation, and local upload mutation preserving existing destinations |
 | `test_cross_profile.py` | Copying between two independent clients, and a read-only destination refusing before anything is written |
 | `test_discovery.py` | Deep search filters, the sync planner's tree, duplicate fingerprints, usage totals across pages, preview windows |
@@ -581,7 +646,7 @@ window actually did:
 | `test_media_preview.py` | The player opening a real object through its presigned link |
 | `test_bucket_access.py` | The Access, Logging and Replication tabs rendered from the server's answers, and a policy template the service accepts |
 | `test_trash_and_watch.py` | Delete-to-trash, restore and empty trash; a download watch filling a folder, and refusing a pass that would empty it |
-| `test_cli.py` | `s3duck-cli` through its own connection path: sync up and down, `--delete`, `cp`, `ls`, exit codes |
+| `test_cli.py` | `s3duck-cli` through its own connection path: sync up and down, `--delete`, `--checksum`, `cp`, `mv`, `rm`, `du`, `presign`, wildcards, s3-to-s3, `ls`, exit codes |
 | `test_recovery_and_editing.py` | Point-in-time restore through its dialog and the queue; two runs of two-way sync, the second propagating a local deletion, and an edit on both sides staying a conflict until resolved; a save in another program uploaded by the real file watcher, and a server-side change not overwritten; a real image filling its thumbnail |
 
 ## Continuous integration
@@ -619,6 +684,7 @@ GitHub Actions (`.github/workflows/ci.yml`) runs four jobs on every push to
 | keyring       | optional                   | Keep the credential key in the OS secret store |
 | QtMultimedia  | optional                   | Audio and video preview (part of the PyQt6 wheel; `python3-pyqt6.qtmultimedia` on Debian) |
 | awscrt        | optional                   | CRC32C and CRC64NVME upload checksums          |
+| PyNaCl        | optional (1.5.0 pinned)    | Encrypted vaults                                |
 | pyinstaller   | 6.18.0 pinned              | Binary packaging — installed by `requirements.txt`, used only by the build targets |
 
 *Pinned* is the version in `requirements.txt`, which CI and the end-to-end

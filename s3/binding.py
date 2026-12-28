@@ -6,20 +6,76 @@ bucket is a probe rather than a constructor argument.
 """
 
 import boto3
+import botocore.client
 import botocore.config
 import botocore.exceptions
+import copy
 import os
 import threading
 import uuid
 from boto3.s3.transfer import TransferConfig
+from core.bucket_names import (
+    ALIAS, bucket_name as own_spelling, is_aws_host, is_directory_endpoint,
+)
 from core.endpoints import aws_endpoint_region, strip_bucket_label
+from s3.locations import register_location_rules
 from urllib.parse import urlparse
+
+
+# One session for the process. A session caches every service description it
+# has loaded, so the second client built on it is several times cheaper than
+# the first, and nothing a model keeps on it is per-model: credentials are
+# passed to client() explicitly.
+#
+# A session is not safe to build clients on from two threads at once, hence
+# the lock; a finished client is safe to use from any number of them.
+_session_lock = threading.RLock()
+_shared_session = None
+
+# How many built clients a model and its clones keep. A profile needs one per bucket
+# binding it has open; the bound is only there so a long session that walks
+# hundreds of off-region buckets does not keep hundreds of connection pools.
+CLIENT_CACHE_SIZE = 24
+
+# Ceiling on one client's connection pool, whatever the settings multiply to.
+MAX_POOL_CONNECTIONS = 128
+# Connections kept beyond the transfer fan-out: listings, HEADs and dialogs
+# share the client with the jobs.
+POOL_HEADROOM = 8
+
+
+def shared_session():
+    """The process-wide boto3 session, built on first use."""
+    global _shared_session
+    with _session_lock:
+        if _shared_session is None:
+            _shared_session = boto3.session.Session()
+        return _shared_session
 
 
 def _response_headers(response) -> dict:
     """The HTTP headers botocore keeps on a parsed response (or error), or {}."""
     meta = (response or {}).get("ResponseMetadata") or {}
     return meta.get("HTTPHeaders") or {}
+
+
+def _metered_view(client, meter):
+    """
+    *client* with *meter* listening too, sharing its connection pool.
+
+    A shallow copy whose event emitter is its own: the hooks already on the
+    client come along, and what is added here is not heard through the
+    original. Anything that is not a botocore client is returned as it is.
+    """
+    if not isinstance(client, botocore.client.BaseClient):
+        return client
+    # Not copy.copy: the client answers __getattr__ from attributes the empty
+    # copy does not have yet, and never returns.
+    view = object.__new__(type(client))
+    view.__dict__.update(client.__dict__)
+    view.meta = copy.copy(client.meta)
+    view.meta.events = copy.copy(client.meta.events)
+    return meter.attach(view)
 
 
 class BindingMixin:
@@ -44,17 +100,26 @@ bucket is a probe rather than a constructor argument.
 
     def clone_for_worker(self):
         """
-        Build a lightweight copy of this model that owns its own boto3 session
-        and client cache, so background workers can call list()/list_buckets()
-        without racing the main thread on shared client/region/endpoint state.
+        Build a lightweight copy of this model, so background workers can
+        call list()/list_buckets() without racing the main thread on shared
+        client/region/endpoint state.
 
-        Connection state and current navigation state are snapshotted by value;
-        the cached _client is intentionally not shared.
+        Connection state and current navigation state are snapshotted by
+        value: those fields are what the race is on. The session and the
+        client are shared. A botocore client is thread-safe and is never
+        mutated after _make_client returns it — a rebind REPLACES the clone's
+        reference — so a clone starts with a warm connection pool instead of
+        paying to build a session and a client and then a TCP and TLS
+        handshake for its first request.
         """
         cls = type(self)
         m = cls.__new__(cls)
-        m.session = boto3.session.Session()
-        m._client = None
+        m.session = self.session
+        m._client = self._client
+        m._clients = self._client_cache()
+        m.account_cache = getattr(self, "account_cache", None)
+        if m.account_cache is None:
+            m.account_cache = {}
         m.current_folder = self.current_folder
         m.prev_folder = self.prev_folder
         m.endpoint_url = self.endpoint_url
@@ -65,6 +130,10 @@ bucket is a probe rather than a constructor argument.
         m.access_key = self.access_key
         m.secret_key = self.secret_key
         m.session_token = self.session_token
+        # By reference: a renewal reaches every clone, running or queued.
+        m.credential_source = self.credential_source
+        m.cdn_distribution = self.cdn_distribution
+        m.cdn_path_map = self.cdn_path_map
         m.read_only = self.read_only
         m.requester_pays = self.requester_pays
         m.sse_c_key = getattr(self, "sse_c_key", b"")
@@ -74,6 +143,15 @@ bucket is a probe rather than a constructor argument.
         m.parallel_files = self.parallel_files
         m.rate_limiter = self.rate_limiter
         m.verify_downloads = self.verify_downloads
+        m.preserve_mtime = getattr(self, "preserve_mtime", True)
+        m.store_mtime_metadata = getattr(self, "store_mtime_metadata", False)
+        m.preserve_copy_encryption = getattr(
+            self, "preserve_copy_encryption", True)
+        m.parallel_walk = getattr(self, "parallel_walk", False)
+        m.adaptive_throttle = getattr(self, "adaptive_throttle", False)
+        m.request_meter = getattr(self, "request_meter", None)
+        m.job_meter = getattr(self, "job_meter", None)
+        m.folder_markers = getattr(self, "folder_markers", "all")
         m.checksum_algorithm = self.checksum_algorithm
         m.multipart_threshold_mb = self.multipart_threshold_mb
         m.multipart_chunksize_mb = self.multipart_chunksize_mb
@@ -138,19 +216,108 @@ bucket is a probe rather than a constructor argument.
         use_path=None,
     ):
         """
-        Build (but do NOT cache) an S3 client from overrides or current object state.
+        An S3 client for the overrides or the current object state.
+
+        Not stored on the model — the caller decides whether it becomes
+        self._client — but the same settings return the same client for as
+        long as the session lives: everything that shapes a client is in the
+        key, and nothing changes one after it is handed out.
         """
         endpoint_url = endpoint_url if endpoint_url is not None else self.endpoint_url
         region = region if region is not None else self.region_name
         use_path = self.use_path if use_path is None else use_path
 
-        params = {
-            "endpoint_url": endpoint_url,
-            "aws_access_key_id": self.access_key,
-            "aws_secret_access_key": self.secret_key,
-        }
-        if self.session_token:
-            params["aws_session_token"] = self.session_token
+        key = self._client_key(endpoint_url, region, use_path)
+        lock, clients = self._client_cache()
+        with lock:
+            client = clients.get(key)
+            if client is not None:
+                # Most recently used last, so the bound drops the idle ones.
+                clients.pop(key)
+                clients[key] = client
+                return client
+        with _session_lock:
+            client = self._build_client(endpoint_url, region, use_path)
+        with lock:
+            # Two threads can build the same client at once; the first one
+            # stored wins so both end up sharing a pool.
+            client = clients.setdefault(key, client)
+            while len(clients) > CLIENT_CACHE_SIZE:
+                clients.pop(next(iter(clients)))
+        return client
+
+    def _client_cache(self):
+        """
+        (lock, {key: client}) shared by this model and every clone of it.
+
+        Per model family rather than per process: two windows on one profile
+        each keep their own clients, which costs one extra client and buys
+        that nothing registered on one model's client — a test's stub, a
+        hook — is ever seen through another's.
+        """
+        cache = getattr(self, "_clients", None)
+        if cache is None:
+            cache = self._clients = (threading.Lock(), {})
+        return cache
+
+    def pool_connections(self) -> int:
+        """
+        Connections one client may keep open.
+
+        botocore's default is 10, and every connection past the pool's size is
+        opened, used once and thrown away — a TCP and TLS handshake each time.
+        Default settings already run 4 files x 4 parts on one client.
+        """
+        fan_out = (int(getattr(self, "parallel_files", 1) or 1)
+                   * int(getattr(self, "transfer_concurrency", 1) or 1))
+        return max(10, min(fan_out + POOL_HEADROOM, MAX_POOL_CONNECTIONS))
+
+    def _client_key(self, endpoint_url, region, use_path):
+        """Everything that makes one client different from another."""
+        return (
+            endpoint_url, region or "", bool(use_path),
+            self._credential_key(),
+            bool(self.no_ssl_check), self.ca_bundle or "",
+            str(self.proxy_url or "").strip(),
+            self.timeout, self.read_timeout, self.retries,
+            self.pool_connections(),
+            bool(getattr(self, "adaptive_throttle", False)),
+            bool(self.requester_pays),
+            bytes(getattr(self, "sse_c_key", b"") or b""),
+        )
+
+    def set_adaptive_throttle(self, enabled) -> bool:
+        """Switch throttle-aware pacing on or off; rebuilds the client."""
+        enabled = bool(enabled)
+        if enabled != getattr(self, "adaptive_throttle", False):
+            self.adaptive_throttle = enabled
+            self._drop_client_for_new_settings()
+        return enabled
+
+    def _drop_client_for_new_settings(self):
+        """
+        Forget the bound client after a setting in its key changed.
+
+        The binding itself (endpoint, region, style) is still on the model,
+        so the next use builds — or finds — the client for the new settings.
+        A client some test or caller placed here by hand is left alone: it
+        was not built from the settings, so they do not invalidate it.
+        """
+        current = getattr(self, "_client", None)
+        if current is None:
+            return
+        _lock, clients = self._client_cache()
+        if any(current is known for known in list(clients.values())):
+            self._client = None
+
+    def _build_client(self, endpoint_url, region, use_path):
+        """Construct a client; _make_client is the cached way in."""
+        session, params = self._signing_session()
+        # The host of a directory bucket is botocore's to build and sign for;
+        # the endpoint only says that this is one.
+        express = is_directory_endpoint(endpoint_url)
+        if not express:
+            params["endpoint_url"] = endpoint_url
         if region:
             params.update({"region_name": region})
 
@@ -177,14 +344,42 @@ bucket is a probe rather than a constructor argument.
             "signature_version": "s3v4",
             "connect_timeout": self.timeout,
             "read_timeout": self.read_timeout,
-            "retries": {"max_attempts": self.retries, "mode": "standard"},
+            # "adaptive" is "standard" plus a client-side rate limit that
+            # tightens when the service answers SlowDown or 503 and relaxes
+            # as it stops: the fan-out backs off as one, instead of every
+            # thread retrying into the same throttle.
+            "retries": {"max_attempts": self.retries,
+                        "mode": ("adaptive"
+                                 if getattr(self, "adaptive_throttle", False)
+                                 else "standard")},
+            "max_pool_connections": self.pool_connections(),
         }
+        if express:
+            # A pinned signature is applied to every request, and these are
+            # signed as "s3express" with the keys of a session.
+            del config_args["signature_version"]
+            config_args["ignore_configured_endpoint_urls"] = True
         proxies = self.proxy_settings()
         if proxies:
             config_args["proxies"] = proxies
-        params.update({"config": botocore.config.Config(**config_args)})
-        client = self.session.client("s3", **params)
+        try:
+            # A NAT or load balancer drops an idle connection without telling
+            # either end; with keepalive the pool notices instead of handing
+            # a dead socket to the next request.
+            config = botocore.config.Config(tcp_keepalive=True, **config_args)
+        except TypeError:
+            # An SDK from before the option existed.
+            config = botocore.config.Config(**config_args)
+        params.update({"config": config})
+        client = session.client("s3", **params)
+        if self.credential_source is not None:
+            self.credential_source.attach(client)
+        meter = getattr(self, "request_meter", None)
+        if meter is not None:
+            meter.attach(client)
         self._register_ranged_checksum_guard(client)
+        if is_aws_host(endpoint_url):
+            register_location_rules(client, endpoint_url)
         if self.requester_pays:
             self._register_requester_pays(client)
         if getattr(self, "sse_c_key", b""):
@@ -289,8 +484,21 @@ bucket is a probe rather than a constructor argument.
     @property
     def client(self):
         if self._client is None:
+            routed = self._routed_binding(self.bucket)
+            if routed:
+                self.endpoint_url, self.region_name, self.use_path = routed
             self._client = self._make_client()
-        return self._client
+        meter = getattr(self, "job_meter", None)
+        if meter is None:
+            return self._client
+        # A job's own count. The client is shared by everything running, so
+        # the job sends through a view of it: same connections, one more
+        # listener. Rebuilt when a rebind replaces the client underneath.
+        seen = getattr(self, "_job_view", None)
+        if seen is None or seen[0] is not self._client or seen[1] is not meter:
+            seen = self._job_view = (
+                self._client, meter, _metered_view(self._client, meter))
+        return seen[2]
 
     @staticmethod
     def _list_one_page(client_obj, bucket_name: str) -> dict:
@@ -309,7 +517,7 @@ bucket is a probe rather than a constructor argument.
                 Bucket=bucket_name,
                 Prefix="",
                 Delimiter="/",
-                PaginationConfig={"MaxItems": 1},
+                PaginationConfig={"MaxItems": 1, "PageSize": 1},
         ):
             return _response_headers(page)
         return {}
@@ -411,6 +619,8 @@ bucket is a probe rather than a constructor argument.
         the bucket before it replaces a binding that is known to work.
         """
         client_obj, endpoint, region, use_path = binding
+        if self._routed_binding(bucket_name):
+            return binding
         real = self._bucket_region(client_obj, bucket_name, endpoint, headers)
         if not real:
             return binding
@@ -469,7 +679,7 @@ bucket is a probe rather than a constructor argument.
                     Bucket=bucket_name,
                     Prefix="",
                     Delimiter="/",
-                    PaginationConfig={"MaxItems": 1},
+                    PaginationConfig={"MaxItems": 1, "PageSize": 1},
                 )
                 for page in iterator:
                     return True, None, None, _response_headers(page)
@@ -493,6 +703,20 @@ bucket is a probe rather than a constructor argument.
             # one's success is checked for the region it really reached.
             return self._settle_bucket_region(
                 bucket_name, (client, endpoint, region, use_path), headers)
+
+        routed = self._routed_binding(bucket_name)
+        if routed:
+            # Nothing to look for: the name says where it is served from.
+            endpoint, region, use_path = routed
+            client = self._make_client(
+                endpoint_url=endpoint, region=region, use_path=use_path)
+            self._list_one_page(client, bucket_name)
+            return client, endpoint, region, use_path
+        if self.use_path and self.location_kind(bucket_name) == ALIAS:
+            # An alias has no path-style address at all.
+            probe = self.clone_for_worker()
+            probe.use_path = False
+            return probe._probe_bucket_binding(bucket_name)
 
         last_err = None
 
@@ -674,6 +898,7 @@ bucket is a probe rather than a constructor argument.
         - If probe succeeds, commit new client + nav state.
         - If it fails, raise without touching current state.
         """
+        bucket_name = own_spelling(bucket_name)
         client_ok, new_endpoint, new_region, new_use_path = self._try_bind_bucket(
             bucket_name
         )
@@ -688,6 +913,41 @@ bucket is a probe rather than a constructor argument.
         # reset navigation inside bucket
         self.current_folder = ""
         self.prev_folder = ""
+
+    def adopt_cached_binding(self, bucket_name: str) -> bool:
+        """
+        Enter *bucket_name* on the combination that worked last time, without
+        a request. False when none is known; nothing has changed then.
+
+        The caller's next listing is the proof: it either succeeds, and
+        confirm_binding reads the region off its answer, or it fails and the
+        caller runs enter_bucket, which probes.
+        """
+        cached = self.binding_cache.get(bucket_name)
+        if not cached:
+            return False
+        endpoint, region, use_path = cached
+        client = self._make_client(
+            endpoint_url=endpoint, region=region, use_path=use_path)
+        self.bucket = bucket_name
+        self.endpoint_url, self.region_name, self.use_path = cached
+        self._client = client
+        self.current_folder = ""
+        self.prev_folder = ""
+        return True
+
+    def confirm_binding(self, headers):
+        """
+        Settle an adopted binding from the *headers* of a listing it made:
+        an entry persisted with the wrong region lists fine through
+        botocore's redirect and would otherwise never be put right.
+        """
+        result = self._settle_bucket_region(
+            self.bucket,
+            (self.client, self.endpoint_url, self.region_name, self.use_path),
+            headers)
+        self._client, self.endpoint_url, self.region_name, self.use_path = result
+        self.binding_cache[self.bucket] = tuple(result[1:])
 
     def check_profile(self):
         """
@@ -757,6 +1017,9 @@ bucket is a probe rather than a constructor argument.
         """
         region_hint = None
         endpoint_hint = None
+        if self.location_kind(bucket_name):
+            # The name already says what a hint would.
+            return None, None
 
         # try both addressing styles to maximize chances of getting headers back
         for style in [self.use_path, not self.use_path]:

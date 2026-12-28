@@ -12,13 +12,25 @@ from core.local_files import is_transfer_scratch
 from core.naming import _dest_inside_source
 
 
-def _build_upload_job_for_path(path: str, dest_prefix: str) -> list:
+# What a folder upload writes for the directories themselves.
+FOLDER_MARKERS_ALL = "all"       # a zero-byte "dir/" object per directory
+FOLDER_MARKERS_EMPTY = "empty"   # only for a directory with nothing in it
+
+
+def _build_upload_job_for_path(path: str, dest_prefix: str,
+                               markers: str = FOLDER_MARKERS_ALL) -> list:
     """
     Build upload job entries [(key, local_path_or_None), ...] for one local
     file or directory tree, rooted under dest_prefix. Directories contribute
     a placeholder entry (local None) per directory level plus one entry per
     file. os.walk stays inside 'path'; a glob on path + "**/**" also matched
     sibling dirs sharing the name prefix.
+
+    With *markers* ``FOLDER_MARKERS_EMPTY`` a directory gets its placeholder
+    only when the walk finds nothing under it to upload: a folder that holds
+    an object exists in S3 without one, so a tree of D directories is D
+    fewer PUTs and D fewer zero-byte objects. The default keeps every
+    marker, which some tools rely on to show a folder at all.
     """
     if not path:
         return []
@@ -27,10 +39,11 @@ def _build_upload_job_for_path(path: str, dest_prefix: str) -> list:
     dest_prefix = dest_prefix or ""
     job = []
     if os.path.isdir(path):
-        for dirpath, _dirnames, filenames in os.walk(path):
+        for dirpath, dirnames, filenames in os.walk(path):
             dir_key = pathlib.Path(
                 os.path.join(dest_prefix, os.path.relpath(dirpath, base_path))
             ).as_posix()
+            marker_at = len(job)
             job.append((dir_key, None))
             for filename in filenames:
                 full = os.path.join(dirpath, filename)
@@ -43,6 +56,15 @@ def _build_upload_job_for_path(path: str, dest_prefix: str) -> list:
                     os.path.join(dest_prefix, os.path.relpath(full, base_path))
                 ).as_posix()
                 job.append((key, full))
+            # A link to a directory is listed but not walked, so nothing
+            # below it can stand in for this one.
+            walked = any(not os.path.islink(os.path.join(dirpath, name))
+                         for name in dirnames)
+            if (markers == FOLDER_MARKERS_EMPTY
+                    and (len(job) > marker_at + 1 or walked)):
+                # Something will be uploaded under this directory, or one of
+                # its subdirectories will speak for it.
+                del job[marker_at]
     else:
         key = pathlib.Path(
             os.path.join(dest_prefix, os.path.relpath(path, base_path))

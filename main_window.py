@@ -1,19 +1,12 @@
 import os
 import sys
+import threading
 from datetime import datetime, timezone
 
 try:
     from PyQt6 import sip
 except ImportError:
     sip = None
-
-# Optional: shipped with PyQt6 but absent from stripped-down builds.
-try:
-    from PyQt6.QtPdf import QPdfDocument
-    from PyQt6.QtPdfWidgets import QPdfView
-except ImportError:
-    QPdfDocument = None
-    QPdfView = None
 
 from PyQt6 import QtCore
 from PyQt6 import QtWidgets
@@ -53,9 +46,13 @@ from settings_store import SettingsStore
 # suite import them from.
 from ui.context_menu import show_listing_menu
 from ui.window.access import AccessWindowMixin
+from ui.window.access_logs import AccessLogWindowMixin
 from ui.window.bookmarks import BookmarksMixin
+from ui.window.bulk_edit import BulkEditWindowMixin
+from ui.window.cdn import CdnWindowMixin
 from ui.window.credentials import CredentialsMixin
 from ui.window.external_edit import ExternalEditMixin
+from ui.window.filtered_transfers import FilteredTransferMixin
 from ui.window.history import HistoryMixin
 from ui.window.navigation import NavigationMixin
 from ui.window.point_in_time import PointInTimeMixin
@@ -68,6 +65,8 @@ from ui.window.transfers import TransferQueueMixin
 from ui.window.trash import TrashMixin
 from ui.window.two_way import TwoWaySyncMixin
 from ui.window.usage import UsageMixin
+from ui.window.vault import VaultWindowMixin
+from ui.window.version_browser import VersionBrowserMixin
 from ui.window.watch import WatchMixin
 from ui.constants import (
     CREDENTIAL_CHECK_INTERVAL_MS, LIST_COLUMNS, LIST_COLUMN_DEFAULT_WIDTHS,
@@ -86,9 +85,11 @@ from ui.dialogs.duplicates import DuplicateFinderDialog
 from ui.dialogs.filter_list import CommandPaletteDialog, QuickOpenDialog
 from ui.dialogs.history import OverwriteDialog
 from ui.dialogs.incomplete_uploads import IncompleteUploadsDialog
+from ui.dialogs.mfa import unlock_session
 from ui.dialogs.presigned import PresignedLinkDialog
 from ui.dialogs.preview import PreviewDialog
 from ui.dialogs.search import SearchDialog
+from ui.dialogs.share_links import ShareLinksDialog
 from ui.dialogs.shortcuts import ShortcutsDialog
 from ui.dialogs.tags import MetadataDialog, TagsDialog
 from ui.dialogs.transfer_settings import TransferSettingsDialog
@@ -144,6 +145,21 @@ from core.formatting import (  # noqa: F401
     _listing_summary,
     format_completion_notification, hex_dump, _scaled_bar_values,
 )
+from core.transfer_settings import (
+    PRESERVE_COPY_ENCRYPTION, apply_switches, read_switches,
+)
+from core.batch_offer import (
+    restore_preset, storage_class_preset, tags_preset,
+)
+from core.bandwidth_schedule import (
+    format_schedule, limit_at, minute_of_day, parse_schedule,
+)
+
+# How long log lines are gathered before the view is touched again.
+LOG_FLUSH_INTERVAL_MS = 200
+# How often the bandwidth schedule is looked at. A window of the day starts
+# on a minute, so the limit is at most this late.
+RATE_SCHEDULE_CHECK_MS = 30 * 1000
 
 
 class MainWindow(
@@ -156,16 +172,26 @@ class MainWindow(
     WatchMixin,
     UsageMixin,
     CredentialsMixin,
+    CdnWindowMixin,
     AccessWindowMixin,
+    AccessLogWindowMixin,
     TrashMixin,
     ReportsWindowMixin,
     BatchOpsWindowMixin,
+    BulkEditWindowMixin,
+    FilteredTransferMixin,
+    VersionBrowserMixin,
     ExternalEditMixin,
     TwoWaySyncMixin,
     ThumbnailMixin,
     PointInTimeMixin,
+    VaultWindowMixin,
     QMainWindow,
 ):
+    # log() called from a thread other than the GUI's: the flush is asked
+    # for by signal so that it runs where the log view lives.
+    _log_wake = QtCore.pyqtSignal()
+
     def __init__(self, *args, current_dir, qsettings, profile,
                  start_location=None, **kwargs):
         """
@@ -218,6 +244,7 @@ class MainWindow(
             proxy_url=profile.proxy_url,
             ca_bundle=profile.ca_bundle,
         )
+        self.use_credentials_of(profile)
         self._load_binding_cache()
         self._load_upload_options()
         self._bookmarks = []
@@ -362,14 +389,18 @@ class MainWindow(
         self._load_watch_config()
         self._load_tabs()
 
-        self.navigate(show_loading=True)
-        # After the first listing, so a failed reopen leaves a usable window
-        # showing the bucket list rather than nothing at all.
         # A location the user asked for outright (an s3:// argument or link)
         # takes the place of the stored one. Opened afterwards instead, it
         # met the reopen still in flight, was refused as "Opening bucket --
         # please wait" and the window came up somewhere else.
         self.restore_last_location(start_location)
+        # The bucket list is asked for only when the window opens ON it.
+        # Requested first and unconditionally, it was a ListBuckets whose
+        # answer the reopen threw away. A reopen that fails still ends on
+        # the bucket list: enter_bucket_async's failure path lists it.
+        # A bucket whose binding is known is being listed already.
+        if not self.bucket_enter_active() and not self._nav_in_flight:
+            self.navigate(show_loading=True)
         if self.store.get_bool("thumbnail_view", False):
             self.set_thumbnail_view(True)
         # Offered, never started: the user may have closed the window to
@@ -405,6 +436,14 @@ class MainWindow(
         """The log pane, in a font that can draw an emoji."""
         self.logview = QPlainTextEdit(self)
         self.logview.setMaximumBlockCount(3000)  # prevents UI freeze on huge logs
+        # Lines log() is holding back for the view; see log().
+        self._log_pending = []
+        self._log_lock = threading.Lock()
+        self._log_timer = QTimer(self)
+        self._log_timer.setSingleShot(True)
+        self._log_timer.setInterval(LOG_FLUSH_INTERVAL_MS)
+        self._log_timer.timeout.connect(self._on_log_timer)
+        self._log_wake.connect(self._log_kick)
 
         def _apply_emoji_safe_font(widget):
             pt = widget.font().pointSize()
@@ -724,12 +763,56 @@ class MainWindow(
 
 
     def log(self, message: str):
+        """
+        Add a line to the log view and the log file.
+
+        A job over ten thousand objects logs ten thousand lines, and each
+        used to be its own ``appendPlainText`` -- a layout pass of the view
+        per line, on the thread that also has to paint the progress bar.
+        A line after a quiet spell still appears at once; the ones that
+        follow within the next 200 ms are held and added in one piece when
+        the timer fires. Nothing is held past the window closing.
+        """
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         line = f"[{ts}] {message}"
-        self.logview.appendPlainText(line)
         # The view is capped and dies with the window; the file is what is
-        # left to look at afterwards.
+        # left to look at afterwards. Written through at once -- into the
+        # open handle's buffer, which flush_log() puts on disk.
         self.log_file.write(f"{line}  [{self.profile_name}]")
+        with self._log_lock:
+            self._log_pending.append(line)
+        if threading.current_thread() is not threading.main_thread():
+            self._log_wake.emit()
+        elif getattr(self, "_closing", False):
+            # No timer can be counted on to fire once the window is going.
+            self.flush_log()
+        else:
+            self._log_kick()
+
+    def _log_kick(self):
+        """Show what is pending now, unless a flush has just happened."""
+        if not self._log_timer.isActive():
+            self.flush_log()
+            self._log_timer.start()
+
+    def _on_log_timer(self):
+        if self._log_pending:
+            self.flush_log()
+            # Lines are still arriving: keep gathering them.
+            self._log_timer.start()
+
+    def flush_log(self):
+        """Put every held line in the view, and the log file on disk."""
+        with self._log_lock:
+            lines, self._log_pending = self._log_pending, []
+        if lines:
+            # More lines than the view keeps would be laid out only to be
+            # dropped again.
+            cap = self.logview.maximumBlockCount()
+            if cap > 0:
+                lines = lines[-cap:]
+            self.logview.appendPlainText("\n".join(lines))
+        self.log_file.flush()
 
 
     def _clear_selection(self):
@@ -823,8 +906,19 @@ class MainWindow(
         act_usage.triggered.connect(lambda: self.request_bucket_usage())
         self.actSizeExplorer = menu.addAction("Size explorer…")
         self.actSizeExplorer.triggered.connect(lambda: self.open_size_explorer())
+        self.actInvalidateCdn = menu.addAction("Invalidate CDN cache…")
+        self.actInvalidateCdn.setToolTip(
+            "Have CloudFront fetch the selection, or this folder, again")
+        self.actInvalidateCdn.triggered.connect(
+            lambda: self.invalidate_cdn_ui())
+        self.actRequests = menu.addAction("Requests this session…")
+        self.actRequests.triggered.connect(lambda: self.show_request_usage())
         self.actInventory = menu.addAction("Inventory report…")
         self.actInventory.triggered.connect(lambda: self.open_inventory())
+        self.actAccessLogs = menu.addAction("Access logs…")
+        self.actAccessLogs.setToolTip(
+            "Who asked this bucket for what, from its server access logs")
+        self.actAccessLogs.triggered.connect(lambda: self.open_access_logs())
         self.actBatchJob = menu.addAction("Batch operations…")
         self.actBatchJob.setToolTip(
             "Tag, restore, re-class or copy every object under a prefix "
@@ -835,8 +929,36 @@ class MainWindow(
         self.actThumbnails = menu.addAction("Thumbnail view")
         self.actThumbnails.setCheckable(True)
         self.actThumbnails.toggled.connect(self.set_thumbnail_view)
+        self.actFlatView = menu.addAction("Flat view (all keys under this folder)")
+        self.actFlatView.setCheckable(True)
+        self.actFlatView.setToolTip(
+            "List every object under the current folder as one list, "
+            "without folders")
+        self.actFlatView.toggled.connect(self.set_flat_view)
+        self.actVersions = menu.addAction("Versions and deleted objects…")
+        self.actVersions.setToolTip(
+            "Browse old versions and deleted objects under this folder; "
+            "restore, download or permanently delete several at once")
+        self.actVersions.triggered.connect(
+            lambda: self.open_version_browser())
         self.actPointInTime = menu.addAction("Restore to a point in time…")
         self.actPointInTime.triggered.connect(lambda: self.open_point_in_time())
+        self.actShareLinks = menu.addAction("Share links for selection…")
+        self.actShareLinks.triggered.connect(lambda: self.share_links())
+        bulk = menu.addMenu("Edit selection")
+        for label, handler in (
+                ("Edit metadata on selection…", self.bulk_metadata),
+                ("Set ACL on selection…", self.bulk_acl),
+                ("Legal hold on selection…", self.bulk_legal_hold),
+                ("Retention on selection…", self.bulk_retention)):
+            bulk.addAction(label).triggered.connect(
+                lambda _checked=False, run=handler: run())
+        self.actUploadFiltered = menu.addAction("Upload folder with filter…")
+        self.actUploadFiltered.triggered.connect(
+            lambda: self.upload_folder_filtered())
+        self.actDownloadFiltered = menu.addAction("Download with filter…")
+        self.actDownloadFiltered.triggered.connect(
+            lambda: self.download_filtered())
         self.actStopEdits = menu.addAction("Stop external edits")
         self.actStopEdits.setEnabled(False)
         self.actStopEdits.triggered.connect(lambda: self.stop_external_edits())
@@ -861,6 +983,11 @@ class MainWindow(
             lambda: self.bucket_settings())
         self.actSseC = menu.addAction("Customer encryption key (SSE-C)…")
         self.actSseC.triggered.connect(lambda: self.sse_c_key_ui())
+        self.actVault = menu.addAction("Encrypted vault…")
+        self.actVault.setToolTip(
+            "Files encrypted on this computer before they are sent, in "
+            "rclone's crypt format")
+        self.actVault.triggered.connect(lambda: self.open_vault())
         self.actUseTrash = menu.addAction("Delete moves to .trash/")
         self.actUseTrash.setCheckable(True)
         self.actUseTrash.setChecked(self.trash_enabled())
@@ -891,11 +1018,14 @@ class MainWindow(
                 self.settings.value("verify_downloads", "false")).lower() in ("true", "1")
             self.data_model.resumable_uploads = str(
                 self.settings.value("resumable_uploads", "true")).lower() in ("true", "1")
+            # The plain limit, and the windows of the day that replace it.
             try:
-                self.data_model.set_rate_limit(
-                    int(self.settings.value("rate_limit_kbps", 0) or 0) * 1024)
+                self._base_rate_kbps = int(
+                    self.settings.value("rate_limit_kbps", 0) or 0)
             except (TypeError, ValueError):
-                pass
+                self._base_rate_kbps = 0
+            self._rate_schedule = parse_schedule(
+                self.settings.value("rate_limit_schedule", "") or "")
             storage_class = self.settings.value("upload_storage_class", "") or ""
             sse = self.settings.value("upload_sse", "") or ""
             kms = self.settings.value("upload_kms_key", "") or ""
@@ -906,6 +1036,8 @@ class MainWindow(
                 "detect_content_type", "true")).lower() in ("true", "1")
             type_overrides = self.settings.value("content_type_overrides", "") or ""
             upload_rules = self.settings.value("upload_rules", "") or ""
+            switches = read_switches(self.settings.value, self.store.profile_name)
+        apply_switches(self.data_model, switches)
         self.data_model.set_multipart_sizes(
             threshold_mb=threshold_mb, chunksize_mb=chunk_mb)
         self.data_model.set_upload_options(
@@ -916,6 +1048,70 @@ class MainWindow(
             overrides=DataModel.parse_content_type_overrides(type_overrides))
         self.data_model.set_upload_rules(
             DataModel.parse_upload_rules(upload_rules))
+        self._apply_scheduled_rate()
+        self._sync_rate_schedule_timer()
+
+    def _scheduled_rate_kbps(self, now=None) -> int:
+        """The bandwidth limit that should be in force at *now*, in KB/s."""
+        now = now or datetime.now()
+        return limit_at(self._rate_schedule, minute_of_day(now),
+                        self._base_rate_kbps)
+
+    def _set_rate_limit_kbps(self, kbps):
+        """Apply a limit to this model and to every job queued or running."""
+        kbps = max(0, int(kbps or 0))
+        current = getattr(self.data_model, "rate_limiter", None)
+        if kbps == 0 and current is not None and hasattr(current, "set_rate"):
+            # Lifted in place before it is let go: a transfer in the middle
+            # of a file holds this very limiter, and dropping the model's
+            # reference alone would leave it throttled until the file ended
+            # -- the whole night, for one large object.
+            current.set_rate(0)
+        limiter = self.data_model.set_rate_limit(kbps * 1024)
+        # Jobs already queued or running hold clones made before this change;
+        # "all transfers" means them too, sharing the one limiter.
+        for entry in (list(getattr(self, "_transfer_queue", []) or [])
+                      + list(self._running_entries())):
+            model = getattr(entry, "source_model", None)
+            if model is not None:
+                model.rate_limiter = limiter
+        self._applied_rate_kbps = kbps
+        return limiter
+
+    def _apply_scheduled_rate(self, now=None) -> bool:
+        """Bring the limit in line with the schedule; True if it changed."""
+        kbps = self._scheduled_rate_kbps(now)
+        if kbps == getattr(self, "_applied_rate_kbps", None):
+            return False
+        self._set_rate_limit_kbps(kbps)
+        return True
+
+    def _on_rate_schedule_tick(self):
+        if self._apply_scheduled_rate():
+            kbps = self._applied_rate_kbps
+            self.log("bandwidth limit now "
+                     + (f"{kbps} KB/s" if kbps else "unlimited")
+                     + " (schedule)")
+
+    def _sync_rate_schedule_timer(self):
+        """Run the schedule check only while there is a schedule."""
+        timer = getattr(self, "_rate_schedule_timer", None)
+        if not self._rate_schedule:
+            if timer is not None:
+                timer.stop()
+            return
+        if timer is None:
+            timer = QTimer(self)
+            timer.setInterval(RATE_SCHEDULE_CHECK_MS)
+            timer.timeout.connect(self._on_rate_schedule_tick)
+            self._rate_schedule_timer = timer
+        if not timer.isActive():
+            timer.start()
+
+    def _stop_rate_schedule(self):
+        timer = getattr(self, "_rate_schedule_timer", None)
+        if timer is not None:
+            timer.stop()
 
 
     def is_read_only(self) -> bool:
@@ -1115,9 +1311,15 @@ class MainWindow(
         This was one 546-line method, of which the context menu was 467, so
         the two keyboard branches it bracketed were effectively unreadable.
         """
-        if obj is self.search_edit and event.type() == QEvent.Type.KeyPress:
+        # Qt still delivers events to a window being collected, whose
+        # attributes are already gone; an exception here aborts the process.
+        listview = getattr(self, "listview", None)
+        if listview is None:
+            return False
+        if (obj is getattr(self, "search_edit", None)
+                and event.type() == QEvent.Type.KeyPress):
             return self._filter_box_key(event)
-        if obj == self.listview or obj is getattr(self, "thumb_grid", None):
+        if obj == listview or obj is getattr(self, "thumb_grid", None):
             if event.type() == QEvent.Type.ContextMenu:
                 return self._listing_context_menu(event, obj)
             if event.type() == QEvent.Type.KeyPress:
@@ -1157,10 +1359,10 @@ class MainWindow(
         self.simple(title, message)
 
     def properties(self, model, key):
-        try:
-            PropertiesWindow(self, settings=(model, key)).exec()
-        finally:
-            self.invalidate_listing_cache()
+        # Nothing to invalidate afterwards: the dialog only reads, and
+        # clearing the listing cache here made the next visit to every
+        # cached folder pay for a LIST it did not need.
+        PropertiesWindow(self, settings=(model, key)).exec()
 
 
 
@@ -1298,7 +1500,11 @@ class MainWindow(
             job, conflicts, what="file", index_of=self._download_target)
         if not job:
             return
-        self.assign_thread_operation("download", job, need_refresh=False)
+        # The check above listed every folder; the job starts from that
+        # listing instead of making it again.
+        self.assign_thread_operation(
+            "download", job, need_refresh=False,
+            prelisted=self._take_folder_listings(job))
 
 
     def _ensure_tray_icon(self):
@@ -1664,7 +1870,8 @@ class MainWindow(
         # QAction.triggered passes its 'checked' bool; only a real string is
         # an explicit destination prefix.
         dest = folder if isinstance(folder, str) else self.data_model.current_folder
-        job = _build_upload_job_for_path(path, dest)
+        job = _build_upload_job_for_path(
+            path, dest, markers=self.data_model.folder_markers)
         job, if_none_match = self._guard_upload(job)
         if not job:
             return
@@ -1706,6 +1913,10 @@ class MainWindow(
         cur_verify = bool(getattr(self.data_model, "verify_downloads", False))
         with self.store.group():
             cur_rate = int(self.settings.value("rate_limit_kbps", 0) or 0)
+            cur_schedule = parse_schedule(
+                self.settings.value("rate_limit_schedule", "") or "")
+            cur_switches = read_switches(
+                self.settings.value, self.store.profile_name)
 
         dlg = TransferSettingsDialog(
             self,
@@ -1733,6 +1944,8 @@ class MainWindow(
             upload_rules=cur_upload_rules,
             log_to_file=cur_log_to_file,
             parallel_jobs=self.max_parallel_jobs(),
+            rate_schedule=cur_schedule,
+            switches=cur_switches,
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
@@ -1744,14 +1957,14 @@ class MainWindow(
         files = self.data_model.set_parallel_files(dlg.parallel_files())
         self.data_model.verify_downloads = dlg.verify_downloads()
         self.data_model.resumable_uploads = dlg.resumable_uploads()
-        limiter = self.data_model.set_rate_limit(dlg.rate_limit_kbps() * 1024)
-        # Jobs already queued or running hold clones made before this change;
-        # "all transfers" means them too, sharing the one limiter.
-        for entry in (list(getattr(self, "_transfer_queue", []) or [])
-                      + list(self._running_entries())):
-            model = getattr(entry, "source_model", None)
-            if model is not None:
-                model.rate_limiter = limiter
+        switches = dlg.switches()
+        apply_switches(self.data_model, switches)
+        # The limit in force is the schedule's where a window of the day
+        # covers this minute, the plain one otherwise.
+        self._base_rate_kbps = dlg.rate_limit_kbps()
+        self._rate_schedule = dlg.rate_schedule()
+        self._set_rate_limit_kbps(self._scheduled_rate_kbps())
+        self._sync_rate_schedule_timer()
         extra = self.data_model.set_upload_options(
             storage_class=dlg.storage_class(),
             sse=dlg.sse(),
@@ -1774,6 +1987,9 @@ class MainWindow(
                 "auto_retry", "true" if dlg.auto_retry() else "false")
             self.settings.setValue(
                 "log_to_file", "true" if dlg.log_to_file() else "false")
+            # The old file gets what was logged up to here before it goes.
+            self.flush_log()
+            self.log_file.close()
             self.log_file = LogFile(
                 LogFile.default_path() if dlg.log_to_file() else "")
             rules = self.data_model.set_upload_rules(dlg.upload_rules())
@@ -1785,12 +2001,20 @@ class MainWindow(
             self.settings.setValue(
                 "verify_downloads", "true" if dlg.verify_downloads() else "false")
             self.settings.setValue("rate_limit_kbps", dlg.rate_limit_kbps())
+            self.settings.setValue(
+                "rate_limit_schedule", format_schedule(self._rate_schedule))
             self.settings.setValue("upload_storage_class", dlg.storage_class())
             self.settings.setValue("upload_sse", dlg.sse())
             self.settings.setValue("upload_kms_key", dlg.kms_key_id())
             self.settings.setValue("upload_checksum", dlg.checksum_algorithm())
             self.settings.setValue(
                 "resumable_uploads", "true" if dlg.resumable_uploads() else "false")
+            for key, value in switches.items():
+                if key == PRESERVE_COPY_ENCRYPTION:
+                    key = self.store.profile_key(key)
+                self.settings.setValue(
+                    key, value if isinstance(value, str)
+                    else "true" if value else "false")
             self.settings.setValue("multipart_threshold_mb", threshold_mb)
             self.settings.setValue("multipart_chunksize_mb", chunk_mb)
             self.settings.setValue(
@@ -2090,12 +2314,19 @@ class MainWindow(
     def closeEvent(self, e):
         # Before the temp workspace goes: it holds the edited files.
         self.stop_external_edits()
+        self.flush_cdn()
+        # A job waiting for a one-time code would hold up the shutdown below.
+        self.stop_watching_credentials()
         self.writeSettings()
         self._shutdown_threads()
         # Downloaded payloads staged for previews and drag-out live here; they
         # have to outlive the operation, so exit is the first safe moment.
         self.temp_workspace.cleanup()
         self.second_pane.shutdown()
+        # Last: the teardown above logs too, and none of it may be lost.
+        self._stop_rate_schedule()
+        self.flush_log()
+        self.log_file.close()
         e.accept()
 
     def _shutdown_threads(self):
@@ -2138,6 +2369,7 @@ class MainWindow(
         self._pending_retries = []
         try:
             self.shutdown_thumbnails()
+            self.close_version_browsers()
             self.join_two_way_threads()
         except Exception:
             pass
@@ -2201,14 +2433,66 @@ class MainWindow(
         if not key or key.endswith("/") or key.rstrip("/") == UP_ENTRY_LABEL:
             self.statusBar().showMessage("Share links are for files only", 2000)
             return
+        # Asked for on one row of a larger selection: the user means the
+        # selection, as with every other entry of that menu.
+        files = self._selected_file_keys()
+        if len(files) > 1 and key in files:
+            self.share_links(files)
+            return
         PresignedLinkDialog(self, self.data_model, key).exec()
+
+    def _selected_file_keys(self) -> list:
+        return [key for _name, key, is_folder
+                in self._collect_selected_targets() if not is_folder]
+
+    def share_links(self, keys=None):
+        """
+        Presigned download links for every selected file, to copy or to save
+        as CSV. One file gets the single-link dialog, which can also mint
+        upload links and a QR code.
+        """
+        if self.in_bucket_list_mode():
+            return None
+        keys = self._selected_file_keys() if keys is None else [
+            k for k in keys if k and not k.endswith("/")]
+        if not keys:
+            self.statusBar().showMessage("Share links are for files only", 2000)
+            return None
+        if len(keys) == 1:
+            dlg = PresignedLinkDialog(self, self.data_model, keys[0])
+        else:
+            dlg = ShareLinksDialog(self, self.data_model, keys)
+        dlg.exec()
+        return dlg
 
     def make_public_and_copy(self, key: str):
         """Try to make object public-read and copy the direct URL anyway."""
         if not key or key.rstrip("/") == UP_ENTRY_LABEL:
             return
+        clone = self.data_model.clone_for_worker()
+
+        def _publish(_w):
+            ok, reason = clone.make_object_public(key)
+            summary = {"reasons": []}
+            if not ok:
+                # Explain *why* rather than just surfacing the raw error.
+                try:
+                    summary = clone.public_access_summary()
+                except Exception:
+                    pass
+            return ok, reason, summary
+
+        # Off the GUI thread: the ACL write, and the reads that explain a
+        # refusal, froze the window for as long as the endpoint took.
+        result, exc = self._run_with_progress(
+            "Making the object public…", _publish)
+        if result is None and exc is None:
+            self.statusBar().showMessage("Cancelled", 2000)
+            return
         try:
-            ok, reason = self.data_model.make_object_public(key)
+            if exc is not None:
+                raise exc
+            ok, reason, summary = result
 
             # Always copy the direct URL
             url = self.data_model.direct_object_url(key)
@@ -2217,11 +2501,6 @@ class MainWindow(
             if ok:
                 self.statusBar().showMessage("Public URL copied", 3000)
             else:
-                # Explain *why* rather than just surfacing the raw error.
-                try:
-                    summary = self.data_model.public_access_summary()
-                except Exception:
-                    summary = {"reasons": []}
                 why = "\n\n".join(summary.get("reasons") or [])
                 QMessageBox.warning(
                     self,
@@ -2242,6 +2521,15 @@ class MainWindow(
         selection, skipping the [..] up-entry. Folder keys carry a trailing
         '/'; a folder has no class of its own.
         """
+        for ix, _item, name, key, is_folder in self._selected_row_items():
+            yield name, key, is_folder, self.row_storage_class(ix)
+
+    def _selected_row_items(self):
+        """
+        Yield ``(index, primary_item, name, key, is_folder)`` for the current
+        selection, skipping the [..] up-entry. What the listing knows about a
+        row beyond its name -- class, size -- is read off these.
+        """
         sm = self.listview.selectionModel()
         if sm is None:
             return
@@ -2259,7 +2547,7 @@ class MainWindow(
             is_folder = (t == FSObjectType.FOLDER)
             if is_folder:
                 key += "/"
-            yield name, key, is_folder, self.row_storage_class(ix)
+            yield ix, primary_item, name, key, is_folder
 
     def _collect_selected_targets(self):
         """Return [(name, key, is_folder)] for the current selection, skipping
@@ -2280,6 +2568,21 @@ class MainWindow(
         return {key: storage_class
                 for _name, key, _is_folder, storage_class
                 in self._selected_rows() if storage_class}
+
+    def _selected_sizes(self) -> dict:
+        """
+        ``{key: size}`` for the selected files, as the listing reported them.
+
+        Beside the targets for the same reason the classes are. A job row
+        that carries the size spares the worker a request per file made only
+        to learn it. Folders are left out: a folder has no size of its own.
+        """
+        sizes = {}
+        for _ix, item, _name, key, is_folder in self._selected_row_items():
+            size = getattr(item, "size", None)
+            if not is_folder and size is not None:
+                sizes[key] = int(size)
+        return sizes
 
     def sync_to_profile(self):
         """Compare this prefix with one in another profile and run the plan."""
@@ -2349,6 +2652,8 @@ class MainWindow(
                 "removed. Copy instead.")
             return
         dest_model = build_profile_model(profile, bucket)
+        if not unlock_session(self, dest_model):
+            return
         prefix = dlg.destination_prefix()
         job = build_profile_copy_job(items, prefix)
 
@@ -2487,11 +2792,15 @@ class MainWindow(
         """Open the in-app preview for a single file object."""
         if not key or key.endswith("/") or key == UP_ENTRY_LABEL:
             return
+        dlg = PreviewDialog(self, self.data_model, key)
         try:
-            PreviewDialog(self, self.data_model, key).exec()
+            dlg.exec()
         finally:
-            # The preview can save edits back to S3.
-            self.invalidate_listing_cache()
+            # The preview can save edits back to S3, and only then is what
+            # the cache holds (size, date, ETag) out of date. Looking at a
+            # file used to throw every cached listing away.
+            if getattr(dlg, "saved", False):
+                self.invalidate_listing_cache()
 
     def show_versions(self, key: str):
         """Open the object-version manager for a single file object."""
@@ -2524,8 +2833,13 @@ class MainWindow(
         )
         if not ok:
             return
+        offered = self.offer_batch(items, restore_preset(days, tier))
+        if offered is None or not offered[0]:
+            return
+        items, prelisted = offered
         job = [(key, is_folder, days, tier) for _n, key, is_folder in items]
-        self.assign_thread_operation("restore", job, need_refresh=False)
+        self.assign_thread_operation("restore", job, need_refresh=False,
+                                     prelisted=prelisted)
         self.statusBar().showMessage(
             f"Restoring {len(job)} target(s) ({tier}, {days}d)…", 4000
         )
@@ -2535,6 +2849,10 @@ class MainWindow(
         folders), run through the transfer queue."""
         if self.in_bucket_list_mode():
             return
+        # The listing named the class of every row it shows, so a selection
+        # never needs a HEAD to learn it. Targets handed in from elsewhere
+        # (search results) carry no class and are still asked about.
+        known = {} if items is not None else self._selected_storage_classes()
         items = self._collect_selected_targets() if items is None else items
         if not items:
             self.statusBar().showMessage("Select object(s) to change", 2000)
@@ -2543,7 +2861,9 @@ class MainWindow(
         # Preselect the current class of the first concrete file, if any.
         current = "STANDARD"
         first_file = next((k for _n, k, isf in items if not isf), None)
-        if first_file:
+        if first_file and known.get(first_file):
+            current = known[first_file]
+        elif first_file:
             try:
                 resp = self.data_model.object_properties(first_file)
                 if isinstance(resp, dict):
@@ -2559,10 +2879,15 @@ class MainWindow(
         )
         if not ok:
             return
+        offered = self.offer_batch(items, storage_class_preset(cls))
+        if offered is None or not offered[0]:
+            return
+        items, prelisted = offered
         job = [(key, is_folder, cls) for _n, key, is_folder in items]
         # Refreshed: the listed class feeds rename, move, copy and trash,
         # and a stale STANDARD there silently undid the change on the next one.
-        self.assign_thread_operation("set_storage_class", job, need_refresh=True)
+        self.assign_thread_operation("set_storage_class", job,
+                                     need_refresh=True, prelisted=prelisted)
         self.statusBar().showMessage(
             f"Setting storage class to {cls} on {len(job)} target(s)…", 4000
         )
@@ -2897,12 +3222,16 @@ class MainWindow(
                     "do them separately", 4000)
                 return
             folder = self.second_pane.local_target()
+            # The size the listing already shows: a row without one costs
+            # the worker a HEAD per file before its GET.
+            sizes = self._selected_sizes()
             job = []
             for name, key, is_folder in items:
                 if is_folder:
                     job.append((key, None, None, folder))
                 else:
-                    job.append((key, os.path.join(folder, name), None, folder))
+                    job.append((key, os.path.join(folder, name),
+                                sizes.get(key), folder))
             conflicts = {entry[1] for entry in job
                          if entry[1] and os.path.exists(entry[1])}
             # Folders as well, exactly as download() checks them: a folder
@@ -2916,7 +3245,9 @@ class MainWindow(
                 job, conflicts, what="file", index_of=self._download_target)
             if not job:
                 return
-            self.assign_thread_operation("download", job, need_refresh=False)
+            self.assign_thread_operation(
+                "download", job, need_refresh=False,
+                prelisted=self._take_folder_listings(job))
             self.statusBar().showMessage(
                 f"Downloading {len(job)} item(s) to the other pane…", 4000)
             return
@@ -3215,10 +3546,10 @@ class MainWindow(
         if not key or key.endswith("/") or key == UP_ENTRY_LABEL:
             self.statusBar().showMessage("Metadata editing is for files only", 2000)
             return
-        MetadataDialog(self, self.data_model, key).exec()
-
-
-
+        bucket = self.data_model.bucket
+        saved = MetadataDialog(self, self.data_model, key).exec()
+        if saved == QDialog.DialogCode.Accepted:
+            self.cdn_changed(self.data_model, [(bucket, key, False)])
 
 
     def _column_context_menu(self, pos):
@@ -3247,6 +3578,8 @@ class MainWindow(
         act_save = menu.addAction("Save log…")
         chosen = menu.exec(self.logview.mapToGlobal(pos))
         if chosen is act_clear:
+            # What is still held would otherwise reappear after the clear.
+            self.flush_log()
             self.logview.clear()
             self.log("log cleared")
         elif chosen is act_save:
@@ -3261,6 +3594,7 @@ class MainWindow(
             self, "Save log", default, "Text files (*.txt);;All files (*)")
         if not path:
             return
+        self.flush_log()
         try:
             with open(path, "w", encoding="utf-8") as handle:
                 handle.write(self.logview.toPlainText())
@@ -3276,12 +3610,16 @@ class MainWindow(
         """Enable or suspend versioning on the current bucket."""
         if self.in_bucket_list_mode() or not self.data_model.bucket:
             return
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            status = self.data_model.get_bucket_versioning_status()
-        except Exception:
+        # Both requests run off the GUI thread: under a wait cursor a slow
+        # endpoint froze the whole window until the read timed out.
+        clone = self.data_model.clone_for_worker()
+        status, exc = self._run_with_progress(
+            "Reading versioning status…",
+            lambda _w: clone.get_bucket_versioning_status())
+        if status is None and exc is None:
+            return      # cancelled
+        if exc is not None:
             status = ""
-        QApplication.restoreOverrideCursor()
 
         box = QMessageBox(self)
         box.setWindowTitle("Bucket versioning")
@@ -3301,10 +3639,22 @@ class MainWindow(
             target = "Suspended"
         else:
             return
-        try:
-            self.data_model.set_bucket_versioning(target, log_fn=self.log)
-        except Exception as exc:
+        # Gathered and logged here afterwards: the log view belongs to
+        # this thread.
+        lines = []
+        done, exc = self._run_with_progress(
+            "Changing versioning…",
+            lambda _w: (clone.set_bucket_versioning(
+                target, log_fn=lines.append), True)[1])
+        for line in lines:
+            self.log(line)
+        if exc is not None:
             QMessageBox.warning(self, "Bucket versioning", f"Failed:\n{exc}")
+            return
+        if not done:
+            # Cancelled while the request was out: it may still land.
+            self.statusBar().showMessage(
+                "Cancelled; the change may still have been applied", 4000)
             return
         self.log(f"bucket versioning {target.lower()} for {self.data_model.bucket}")
         self.statusBar().showMessage(f"Versioning {target.lower()}", 4000)
@@ -3401,9 +3751,14 @@ class MainWindow(
         add = dlg.tags_to_add()
         remove = dlg.tags_to_remove()
         replace = dlg.replace_all()
+        offered = self.offer_batch(items, *tags_preset(add, remove, replace))
+        if offered is None or not offered[0]:
+            return
+        items, prelisted = offered
         job = [(key, is_folder, add, remove, replace)
                for _n, key, is_folder in items]
-        self.assign_thread_operation("set_tags", job, need_refresh=False)
+        self.assign_thread_operation("set_tags", job, need_refresh=False,
+                                     prelisted=prelisted)
         self.statusBar().showMessage(f"Tagging {len(job)} target(s)…", 3000)
 
     def download_as_zip(self):
@@ -3414,6 +3769,9 @@ class MainWindow(
         if not items:
             self.statusBar().showMessage("Select object(s) to archive", 2000)
             return
+        # Read with the selection, before the modal file picker: a refresh
+        # landing while it is open rebuilds the rows.
+        sizes = self._selected_sizes()
         base = (self.data_model.current_folder or "").rstrip("/").split("/")[-1]
         default = os.path.join(
             os.path.expanduser("~"),
@@ -3425,7 +3783,13 @@ class MainWindow(
         if not path.lower().endswith(".zip"):
             path += ".zip"
         prefix = self.data_model.current_folder or ""
-        job = [(path, prefix, key, is_folder) for _n, key, is_folder in items]
+        # The size rides along in the row: the worker totals the archive
+        # before it starts, and used to ask the service for the size of each
+        # selected file although the listing on screen already had it. None
+        # (a folder, or a row the listing gave no size for) means "ask".
+        job = [(path, prefix, key, is_folder,
+                None if is_folder else sizes.get(key))
+               for _n, key, is_folder in items]
         self.assign_thread_operation("zip_download", job, need_refresh=False)
         self.statusBar().showMessage(f"Archiving {len(job)} item(s)…", 3000)
 
@@ -3639,8 +4003,10 @@ class MainWindow(
             self.statusBar().showMessage("Select a file or folder to rename", 2000)
             return
 
-        old_name, t, storage_class = target
+        row_name, t, storage_class = target
         is_folder = (t == FSObjectType.FOLDER)
+        # A row of the flat view carries its folder; the file stays in it.
+        folder, slash, old_name = row_name.rpartition("/")
         new_name, ok = QInputDialog.getText(
             self, "Rename", "New name:", text=old_name
         )
@@ -3653,7 +4019,7 @@ class MainWindow(
             QMessageBox.warning(self, "Rename", "Name cannot contain '/'.")
             return
 
-        cur = self.data_model.current_folder or ""
+        cur = (self.data_model.current_folder or "") + folder + slash
         if is_folder:
             src_key = cur + old_name + "/"
             dst_key = cur + new_name + "/"

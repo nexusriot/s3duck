@@ -257,7 +257,10 @@ class _StubClient:
         self.registered = []
         self.meta = types.SimpleNamespace(
             events=types.SimpleNamespace(
-                register=lambda name, handler: self.registered.append(name)))
+                register=lambda name, handler, **_kw:
+                    self.registered.append(name),
+                register_last=lambda name, handler, **_kw:
+                    self.registered.append(name)))
 class _CopyPartClient(FakeS3Client):
     """A server that refuses an oversized CopyObject and records the
     multipart copy that follows."""
@@ -652,7 +655,8 @@ class _FakeSyncModel:
     def clone_for_worker(self):
         return self
 
-    def list_tree(self, prefix="", cancel_event=None, log_fn=None):
+    def list_tree(self, prefix="", cancel_event=None, log_fn=None,
+                  with_etag=False):
         return dict(self._remote)
 class _FakeCompareModel:
     """
@@ -705,7 +709,8 @@ class _FakeDuplicateModel:
     def clone_for_worker(self):
         return self
 
-    def list_object_digests(self, prefix="", cancel_event=None, log_fn=None):
+    def list_object_digests(self, prefix="", cancel_event=None, log_fn=None,
+                            **_sharing):
         self.prefixes.append(prefix)
         self.cancel_events.append(cancel_event)
         if self._fail:

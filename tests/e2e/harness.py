@@ -125,8 +125,11 @@ class ServerCase(unittest.TestCase):
     def put(self, key, body=b"x", **kw):
         """Write an object straight through boto3, bypassing the app, so a
         test's fixture cannot be broken by the code under test."""
-        self.model.client.put_object(
-            Bucket=self.bucket, Key=key, Body=body, **kw)
+        if body:
+            # See put_object_body: MinIO stalls the write after an explicit
+            # empty body by thirty seconds.
+            kw["Body"] = body
+        self.model.client.put_object(Bucket=self.bucket, Key=key, **kw)
         return key
 
     def keys(self, prefix=""):

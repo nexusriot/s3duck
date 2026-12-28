@@ -89,6 +89,16 @@ class BuildUploadJobTests(unittest.TestCase):
     def test_empty_path_yields_nothing(self):
         self.assertEqual(_build_upload_job_for_path("", "dest/"), [])
 class BulkRenamePlanTests(unittest.TestCase):
+    def test_a_nested_name_stays_in_its_folder(self):
+        items = [("sub/a.txt", False), ("sub/deep/b.txt", False)]
+        plan, problems = bulk_rename_plan(
+            items, mode=BULK_RENAME_TEMPLATE, template="img{n}{ext}")
+        self.assertEqual(problems, [])
+        self.assertEqual(plan, [("sub/a.txt", "sub/img1.txt"),
+                                ("sub/deep/b.txt", "sub/deep/img2.txt")])
+        plan, _ = bulk_rename_plan(items, find="b", replace="c")
+        self.assertEqual(plan, [("sub/deep/b.txt", "sub/deep/c.txt")])
+
     def test_find_replace_only_changed_entries(self):
         items = [("IMG_1.jpg", False), ("IMG_2.jpg", False), ("notes.txt", False)]
         plan, problems = bulk_rename_plan(

@@ -10,6 +10,7 @@ import os
 import posixpath
 import re
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from core.errors import TransferCancelled
 from core.integrity import (
     etag_is_md5, etag_is_opaque, file_matches_etag, normalize_etag,
@@ -149,7 +150,7 @@ def local_form(rel) -> str:
 
 def build_sync_plan(local_entries, remote_entries, *, direction,
                     delete_extra=False, tolerance=SYNC_MTIME_TOLERANCE_SEC,
-                    exclude=None):
+                    exclude=None, content_check=None, checksum=False):
     """
     Compare two ``{rel_path: (size, mtime_epoch)}`` maps and return the list of
     actions needed to make the destination match the source.
@@ -157,6 +158,20 @@ def build_sync_plan(local_entries, remote_entries, *, direction,
     direction "upload" treats local as the source, "download" treats remote as
     the source. Each action is a dict with keys: action
     (upload/download/delete_remote/delete_local/skip), rel, size, reason.
+
+    *content_check* is ``(rel, local_entry, remote_entry) -> True | False |
+    None`` (see make_content_check), asked only about pairs of the same
+    size. Without *checksum* it is a second opinion on "source is newer":
+    a file whose copy on the other side is older but holds the same bytes
+    is not sent again. That is every file after a sync in the other
+    direction -- an upload leaves each object newer than the file it came
+    from, so the next download sync used to fetch them all back.
+
+    With *checksum* the content decides instead of the times: the same
+    bytes are up to date whatever the clocks say, different bytes are
+    transferred even when the destination looks newer, and a pair that
+    cannot be compared (a multipart ETag of unknown part size, an
+    encrypted object) is transferred rather than assumed equal.
     """
     if direction not in ("upload", "download"):
         raise ValueError("direction must be 'upload' or 'download'")
@@ -207,7 +222,8 @@ def build_sync_plan(local_entries, remote_entries, *, direction,
     for rel in sorted(source):
         if is_excluded(rel):
             continue
-        src_size, src_mtime = source[rel]
+        # An entry may carry more (an ETag third); only these two are read.
+        src_size, src_mtime = source[rel][:2]
         target = landing[rel]
         if owner.get(target, rel) != rel:
             actions.append({
@@ -218,11 +234,27 @@ def build_sync_plan(local_entries, remote_entries, *, direction,
             actions.append({"action": transfer, "rel": rel,
                             "size": src_size, "reason": "missing at destination"})
             continue
-        dst_size, dst_mtime = dest[dest_by_fold[target]]
+        dst_size, dst_mtime = dest[dest_by_fold[target]][:2]
+        newer = float(src_mtime) - float(dst_mtime) > tolerance
+        same = None
+        if (content_check is not None and int(src_size) == int(dst_size)
+                and (checksum or newer)):
+            if direction == "upload":
+                same = content_check(rel, source[rel], dest[dest_by_fold[target]])
+            else:
+                same = content_check(rel, dest[dest_by_fold[target]], source[rel])
         if int(src_size) != int(dst_size):
             actions.append({"action": transfer, "rel": rel,
                             "size": src_size, "reason": "size differs"})
-        elif float(src_mtime) - float(dst_mtime) > tolerance:
+        elif same is True:
+            actions.append({"action": "skip", "rel": rel, "size": src_size,
+                            "reason": "up to date (same content)"})
+        elif checksum and content_check is not None:
+            actions.append({
+                "action": transfer, "rel": rel, "size": src_size,
+                "reason": ("content differs" if same is False
+                           else "content could not be compared")})
+        elif newer:
             actions.append({"action": transfer, "rel": rel,
                             "size": src_size, "reason": "source is newer"})
         else:
@@ -265,7 +297,8 @@ def compare_listed_etags(first, second):
         return False
     return None
 def build_compare_plan(left, right, *, tolerance=SYNC_MTIME_TOLERANCE_SEC,
-                       exclude=None, content_check=None) -> list:
+                       exclude=None, content_check=None,
+                       check_workers=1) -> list:
     """
     Diff two ``{rel_path: (size, mtime[, etag])}`` maps without picking a
     direction.
@@ -290,9 +323,14 @@ def build_compare_plan(left, right, *, tolerance=SYNC_MTIME_TOLERANCE_SEC,
     *tolerance* (the size-and-mtime rule build_sync_plan still uses), and
     otherwise "unverified" -- same size, different time, content unknown --
     rather than a "differs" nothing has shown.
+
+    The content checks are made after the rows are laid out, *check_workers*
+    at a time; ``content_check`` must then be safe to call from several
+    threads at once (make_content_check's is).
     """
     is_excluded = exclude if callable(exclude) else build_exclude_matcher(exclude)
     rows = []
+    pending = []
     for rel in sorted(set(left or {}) | set(right or {})):
         if is_excluded(rel):
             continue
@@ -309,33 +347,72 @@ def build_compare_plan(left, right, *, tolerance=SYNC_MTIME_TOLERANCE_SEC,
         if int(here[0]) != int(there[0]):
             status = "differs"
         else:
-            status = _same_size_status(rel, here, there, tolerance,
-                                       content_check)
+            status, verdict, close = _same_size_status(here, there, tolerance)
+            if status is None and content_check is None:
+                status = _verdict_status(verdict, close)
+            elif status is None:
+                # Settled below, once every pair that needs asking is known.
+                pending.append((len(rows), rel, here, there, close))
         rows.append({
             "rel": rel,
             "status": status,
             "left_size": int(here[0]),
             "right_size": int(there[0]),
         })
+    verdicts = _run_content_checks(content_check, pending, check_workers)
+    for (index, _rel, _here, _there, close), verdict in zip(pending, verdicts):
+        rows[index]["status"] = _verdict_status(verdict, close)
     return rows
-def _same_size_status(rel, here, there, tolerance, content_check) -> str:
-    """build_compare_plan's verdict on two entries of equal size."""
+def _same_size_status(here, there, tolerance) -> tuple:
+    """
+    What the listings alone say about two entries of equal size, as
+    ``(status, verdict, close)``. *status* is None when only a content check
+    could add anything; *verdict* is then what the ETags said (False or
+    None) and *close* whether the timestamps agree.
+    """
     if int(here[0]) == 0:
-        return "same"           # every empty file holds the same bytes
+        return "same", True, True   # every empty file holds the same bytes
     close = abs(float(here[1]) - float(there[1])) <= tolerance
     verdict = compare_listed_etags(listed_etag(here), listed_etag(there))
-    if verdict is None and close:
-        # Nothing cheap to compare and the clocks agree: the old rule, which
-        # spares hashing a local file that has not been touched since.
-        return "same"
-    if verdict is not True and content_check is not None:
-        verdict = content_check(rel, here, there)
+    if verdict is True or (verdict is None and close):
+        # Equal ETags; or nothing cheap to compare and the clocks agree: the
+        # old rule, which spares hashing a local file that has not been
+        # touched since.
+        return "same", verdict, close
+    return None, verdict, close
+def _verdict_status(verdict, close) -> str:
+    """The status a same-size pair ends with, given the last word on it."""
     if verdict is True:
         return "same"
     if verdict is False:
         return "differs"
     return "same" if close else "unverified"
-def make_content_check(left, right, models, *, part_sizes=(), cancel=None):
+def _run_content_checks(content_check, pending, workers) -> list:
+    """
+    ``content_check`` for every pending pair, in order, up to *workers* at a
+    time.
+
+    Each check is a HEAD or two, or a local file hashed, and none depends on
+    another; in a row they are what a compare of two large prefixes spends
+    its time on. The first failure (a cancel is one) is raised once the
+    calls already running have finished, and nothing still queued starts.
+    """
+    if not pending:
+        return []
+    if workers is None or int(workers) <= 1 or len(pending) == 1:
+        return [content_check(rel, here, there)
+                for _index, rel, here, there, _close in pending]
+    with ThreadPoolExecutor(max_workers=int(workers)) as pool:
+        futures = [pool.submit(content_check, rel, here, there)
+                   for _index, rel, here, there, _close in pending]
+        try:
+            return [future.result() for future in futures]
+        except BaseException:
+            for future in futures:
+                future.cancel()
+            raise
+def make_content_check(left, right, models, *, part_sizes=(), cancel=None,
+                       any_size=False, memo=None):
     """
     build_compare_plan's ``content_check`` for two pane sides, each
     ``("local", path)`` or ``("remote", bucket, prefix)``.
@@ -351,7 +428,10 @@ def make_content_check(left, right, models, *, part_sizes=(), cancel=None):
     *models* holds a model bound to each remote side's bucket (None for a
     local side). *part_sizes* are the multipart chunk sizes uploads may have
     used -- a multipart ETag can only be rebuilt at the right one. *cancel*
-    stops the check between files.
+    stops the check between files. *any_size* hashes local files over
+    COMPARE_HASH_LIMIT too. *memo* is a dict that remembers what a local
+    file was found to be until it or the object changes, for a caller that
+    asks again and again.
     """
     sides = (left, right)
     remote = [index for index in (0, 1) if sides[index][0] == "remote"]
@@ -367,8 +447,9 @@ def make_content_check(left, right, models, *, part_sizes=(), cancel=None):
             theirs = remote[0]
             local_root = sides[1 - theirs][1]
             verdict = _local_verdict(
-                os.path.join(local_root, rel.replace("/", os.sep)),
-                entries[theirs], part_sizes)
+                os.path.join(local_root,
+                             rel.lstrip("/").replace("/", os.sep)),
+                entries[theirs], part_sizes, any_size, memo)
         else:
             return None
         if verdict is False and not all(
@@ -378,7 +459,27 @@ def make_content_check(left, right, models, *, part_sizes=(), cancel=None):
         return verdict
 
     return _check
-def _local_verdict(path, entry, part_sizes):
+def sync_part_sizes(model) -> tuple:
+    """
+    The multipart chunk sizes an object may have been uploaded with: this
+    model's own and the 8 MiB default the AWS CLI and boto3 share.
+    """
+    configured = int(getattr(model, "multipart_chunksize_bytes", 0) or 0)
+    default = int(getattr(model, "DEFAULT_MULTIPART_CHUNKSIZE_MB", 8))
+    return tuple(dict.fromkeys(
+        size for size in (configured, default * 1024 * 1024) if size))
+def make_sync_check(local_dir, model, prefix, *, cancel=None, memo=None):
+    """
+    build_sync_plan's ``content_check`` for a folder against a prefix.
+
+    No size limit: reading a large local file costs far less than sending
+    it again, which is what "cannot tell" means to a sync.
+    """
+    return make_content_check(
+        ("local", local_dir), ("remote", model.bucket, prefix or ""),
+        [None, model], part_sizes=sync_part_sizes(model), cancel=cancel,
+        any_size=True, memo=memo)
+def _local_verdict(path, entry, part_sizes, any_size=False, memo=None):
     """
     Whether the local file at *path* holds the bytes of the remote *entry*
     ``(size, mtime, etag)``; None when that cannot be told cheaply.
@@ -388,11 +489,19 @@ def _local_verdict(path, entry, part_sizes):
     """
     size = int(entry[0])
     etag = listed_etag(entry)
-    if not etag or size > COMPARE_HASH_LIMIT:
+    if not etag or (size > COMPARE_HASH_LIMIT and not any_size):
         return None
     guesses = [upload_part_size(size, chunk) for chunk in part_sizes if chunk]
     try:
-        return file_matches_etag(path, etag, guesses)
+        if memo is None:
+            return file_matches_etag(path, etag, guesses)
+        stat = os.stat(path)
+        known = (stat.st_size, stat.st_mtime_ns, etag, tuple(guesses))
+        if path in memo and memo[path][0] == known:
+            return memo[path][1]
+        verdict = file_matches_etag(path, etag, guesses)
+        memo[path] = (known, verdict)
+        return verdict
     except OSError:
         return None
 def _etag_is_digest(model, key) -> bool:

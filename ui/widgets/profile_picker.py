@@ -7,12 +7,15 @@ from PyQt6.QtWidgets import (
 )
 from model import Model as DataModel, prefix_of
 from profile_switcher import decrypt_profile, load_profiles
-from utils import FuncWorker, join_qthread, release_worker_on_finish
+from ui.dialogs.mfa import unlock_session
+from utils import (
+    FuncWorker, credential_mint, join_qthread, release_worker_on_finish,
+)
 
 
 def build_profile_model(profile, bucket=""):
     """A DataModel for another profile's credentials and endpoint."""
-    return DataModel(
+    model = DataModel(
         profile.url,
         profile.region,
         profile.access_key,
@@ -27,6 +30,12 @@ def build_profile_model(profile, bucket=""):
         proxy_url=getattr(profile, "proxy_url", ""),
         ca_bundle=getattr(profile, "ca_bundle", ""),
     )
+    model.use_profile_credentials(profile, credential_mint(
+        getattr(profile, "credential_process", ""),
+        getattr(profile, "aws_profile", "")))
+    model.set_cdn(getattr(profile, "cdn_distribution", ""),
+                  getattr(profile, "cdn_path_map", ""))
+    return model
 
 
 class ProfilePicker(QWidget):
@@ -56,6 +65,11 @@ class ProfilePicker(QWidget):
         for raw in self._raw:
             self.profile.addItem(str(raw.get("name") or "<unnamed>"))
         self.profile.currentIndexChanged.connect(self._on_profile_changed)
+        # Only a choice the user made may ask for a one-time code; opening
+        # the dialog on whichever profile comes first must not.
+        self.profile.activated.connect(self._on_profile_chosen)
+        # Keeps an MFA session alive until the caller has built its own model.
+        self._model = None
 
         self.bucket = QComboBox()
         self.bucket.setEditable(True)
@@ -108,9 +122,27 @@ class ProfilePicker(QWidget):
             self.bucket.setCurrentText(profile.bucket)
         self._load_buckets(profile)
 
+    def _on_profile_chosen(self, _index):
+        source = getattr(self._model, "credential_source", None)
+        if source is None or not source.needs_code or source.has_keys:
+            return
+        if unlock_session(self, self._model):
+            self._fetch_buckets(self._model)
+
     def _load_buckets(self, profile):
         self.stop_loader()
-        model = build_profile_model(profile)
+        model = self._model = build_profile_model(profile)
+        source = getattr(model, "credential_source", None)
+        if source is not None and source.needs_code and not source.has_keys:
+            self.note.setText(
+                "This profile starts with a one-time code. Pick it from the "
+                "list to enter one and see its buckets, or type the bucket.")
+            return
+        self.note.setText("")
+        self._fetch_buckets(model)
+
+    def _fetch_buckets(self, model):
+        self.stop_loader()
 
         def _fetch(_w):
             return [b.name for b in model.list_buckets()]

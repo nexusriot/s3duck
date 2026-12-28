@@ -8,6 +8,7 @@ from PyQt6.QtWidgets import (
 )
 from core.inventory import inventory_duplicates, summarize_inventory
 from core.naming import _human_bytes
+from core.report_source import age_text, report_time
 from s3.reports import SELECT_FORMATS
 from utils import run_with_progress
 
@@ -129,8 +130,11 @@ class InventoryDialog(QDialog):
         manifest = self.result["manifest"]
         prefix = self.prefix.text().strip()
         summary = summarize_inventory(rows, prefix)
+        when = report_time(manifest["created"])
+        made = age_text(when) if when else (
+            manifest["created"] or "unknown date")
         self.status.setText(
-            f"Report of {manifest['created'] or 'unknown date'} for "
+            f"Report of {made} for "
             f"{manifest['source_bucket'] or self._model.bucket}: "
             f"{summary['objects']} object(s), {_human_bytes(summary['bytes'])}"
             " — as of the report, not now.")

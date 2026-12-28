@@ -18,9 +18,9 @@ class TransferHistoryDialog(QDialog):
         self.setWindowTitle("Transfer history")
         self.resize(820, 460)
 
-        self._table = QTableWidget(0, 5)
+        self._table = QTableWidget(0, 6)
         self._table.setHorizontalHeaderLabels(
-            ["When", "Operation", "Items", "Bytes", "Result"])
+            ["When", "Operation", "Items", "Bytes", "Result", "Requests"])
         self._table.horizontalHeader().setSectionResizeMode(
             1, QHeaderView.ResizeMode.Stretch)
         self._table.verticalHeader().setVisible(False)
@@ -61,6 +61,7 @@ class TransferHistoryDialog(QDialog):
                 str(entry.get("items", "")),
                 _human_bytes(entry.get("bytes") or 0),
                 entry.get("status", ""),
+                entry.get("requests", ""),
             ]
             for c, text in enumerate(cells):
                 self._table.setItem(r, c, QTableWidgetItem(text))

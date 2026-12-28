@@ -1,5 +1,6 @@
 """Inventory reports, S3 Select and the QR encoder."""
 
+import botocore.exceptions
 import gzip
 import hashlib
 import io
@@ -120,10 +121,24 @@ class _ReportClient:
         objects = self.objects
 
         class _Pages:
-            def paginate(self, Bucket, Prefix):
-                return [{"Contents": [{"Key": k} for (b, k) in objects
-                                      if b == Bucket and k.startswith(Prefix)]}]
+            def paginate(self, Bucket, Prefix, Delimiter=""):
+                keys = [k for (b, k) in objects
+                        if b == Bucket and k.startswith(Prefix)]
+                if not Delimiter:
+                    return [{"Contents": [{"Key": k} for k in keys]}]
+                folders = sorted({
+                    Prefix + k[len(Prefix):].split(Delimiter)[0] + Delimiter
+                    for k in keys if Delimiter in k[len(Prefix):]})
+                return [{"CommonPrefixes": [{"Prefix": f} for f in folders]}]
         return _Pages()
+
+    def head_object(self, Bucket, Key, **_kw):
+        self.calls.append(("head_object", Key))
+        if (Bucket, Key) not in self.objects:
+            raise botocore.exceptions.ClientError(
+                {"Error": {"Code": "404", "Message": "Not Found"}},
+                "HeadObject")
+        return {}
 
     def select_object_content(self, **kw):
         self.calls.append(kw)

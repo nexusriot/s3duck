@@ -16,8 +16,43 @@ from core.local_files import NAME, child_path, sort_rows, validate_new_name
 from core.locations import parse_s3_location
 from core.naming import _human_bytes, as_epoch
 from model import FSObjectType
+from ui.dialogs.mfa import unlock_session
 from ui.widgets.profile_picker import ProfilePicker, build_profile_model
 from utils import FuncWorker, join_qthread, release_worker_on_finish
+
+
+class _Listed(list):
+    """A remote listing, with whether the cap cut it short and where."""
+
+    truncated = False
+    marker = ""
+
+
+def _listing_rows(items) -> tuple:
+    """``(rows, modified)``: the pane's rows for a remote listing's items."""
+    rows, modified = [], {}
+    for item in items or []:
+        rows.append((item.name, item.type_ == FSObjectType.FOLDER,
+                     int(item.size or 0)))
+        try:
+            modified[item.name] = as_epoch(item.modified)
+        except Exception:
+            pass
+    return rows, modified
+
+
+def _listing_note(count, truncated, cached=False) -> str:
+    """What the status line adds to the folder/file count."""
+    notes = []
+    if truncated:
+        # A capped listing must say so: the first N of a larger prefix
+        # otherwise reads as "this is everything".
+        notes.append(
+            f"first {count:,} entries of a larger prefix — raise the "
+            "listing limit in Transfer settings")
+    if cached:
+        notes.append("cached — press Enter in the path to refresh")
+    return "; ".join(notes)
 
 
 class PaneProfileDialog(QDialog):
@@ -91,6 +126,14 @@ class SecondPane(QWidget):
         # refresh arrived while it ran.
         self._listing_for = None
         self._refresh_again = False
+        self._refresh_again_cached = False
+        # Set by _refresh_moving() for the one refresh() it then makes.
+        self._cache_next = False
+        # Appended to the folder/file count: "first N entries only", "cached".
+        self._status_note = ""
+        # (cache key, the window's invalidation stamp) of the listing in
+        # flight, so a result is only kept if nothing changed meanwhile.
+        self._listing_cache_slot = None
 
         self.mode = QComboBox()
         self.mode.addItem("Local folder", self.LOCAL)
@@ -167,7 +210,7 @@ class SecondPane(QWidget):
             self.mode.setCurrentIndex(index)
             self.mode.blockSignals(False)
         self._last_mode_index = index
-        self.refresh()
+        self._refresh_moving()
 
     def set_remote(self, bucket, prefix):
         """Point the pane at a remote prefix in this account and show it."""
@@ -207,14 +250,17 @@ class SecondPane(QWidget):
             return self._other_bucket, self._other_prefix
         return self._bucket, self._prefix
 
-    def _set_remote_target(self, bucket, prefix):
+    def _set_remote_target(self, bucket, prefix, use_cache=True):
         if self.current_mode() == self.OTHER:
             self._other_bucket, self._other_prefix = bucket, prefix
             if self._other_model is not None:
                 self._other_model.bucket = bucket
         else:
             self._bucket, self._prefix = bucket, prefix
-        self.refresh()
+        if use_cache:
+            self._refresh_moving()
+        else:
+            self.refresh()
 
     def local_target(self) -> str:
         return self._local_dir
@@ -255,7 +301,7 @@ class SecondPane(QWidget):
                 return
             return
         self._last_mode_index = index
-        self.refresh()
+        self._refresh_moving()
 
     def choose_other_profile(self) -> bool:
         """Ask which profile, bucket and prefix to show; True if one was chosen."""
@@ -278,7 +324,11 @@ class SecondPane(QWidget):
             return False
         if profile is None:
             return False
-        self.set_other_profile(profile.name, build_profile_model(profile, bucket),
+        other = build_profile_model(profile, bucket)
+        if not unlock_session(self, other):
+            return False
+        self._mw.watch_credentials(other)
+        self.set_other_profile(profile.name, other,
                                bucket, dlg.picker.destination_prefix())
         return True
 
@@ -312,7 +362,10 @@ class SecondPane(QWidget):
             text = text.split("]", 1)[-1].strip()
         bucket, prefix = parse_s3_location(text, current_bucket)
         if bucket:
-            self._set_remote_target(bucket, prefix)
+            # Enter on the location already shown is this pane's Refresh.
+            self._set_remote_target(
+                bucket, prefix,
+                use_cache=(bucket, prefix) != self.remote_target())
 
     def go_up(self):
         if self.current_mode() == self.LOCAL:
@@ -550,6 +603,39 @@ class SecondPane(QWidget):
         return (mode, id(self._other_model) if mode == self.OTHER else None,
                 bucket, prefix)
 
+    def _listing_limit(self) -> int:
+        """The window's listing cap; 0 (none) without a window to ask."""
+        limit = getattr(self._mw, "listing_limit", None)
+        try:
+            return max(0, int(limit())) if callable(limit) else 0
+        except (TypeError, ValueError):
+            return 0
+
+    def _listing_cache(self):
+        """The window's listing cache, shared with the main pane."""
+        getter = getattr(self._mw, "listing_cache", None)
+        return getter() if callable(getter) else None
+
+    def _listing_cache_key(self, bucket, prefix, limit) -> tuple:
+        # The same shape as the window's own keys, so a folder either pane
+        # has listed is a hit for the other.
+        if self.current_mode() == self.OTHER:
+            owner = (self._other_profile,
+                     getattr(self._other_model, "profile_endpoint_url", ""))
+        else:
+            owner = (getattr(self._mw, "profile_name", ""),
+                     getattr(self._model, "profile_endpoint_url", ""))
+        return (*owner, bucket, prefix, limit, False)
+
+    def _refresh_moving(self):
+        """
+        Refresh because the pane moved, not because the user asked for a
+        fresh look: a folder this session has already listed may be shown
+        from the window's listing cache.
+        """
+        self._cache_next = True
+        self.refresh()
+
     def refresh(self):
         """
         Show the current target's contents.
@@ -559,9 +645,14 @@ class SecondPane(QWidget):
         stay on screen once the target moved: they are cleared before a new
         remote listing starts, and a listing that lands for a target the
         pane has left since is thrown away rather than shown.
+
+        Called as it is, the folder is fetched again; _refresh_moving() is
+        the variant that may answer from the window's listing cache.
         """
         if self._closed:
             return
+        use_cache, self._cache_next = self._cache_next, False
+        self._status_note = ""
         self.path.setText(self.location())
         if self.current_mode() == self.LOCAL:
             # The rows are no longer any remote listing: switching back must
@@ -584,6 +675,9 @@ class SecondPane(QWidget):
             if self._listing_for != self.view_target():
                 self._show([])
                 self.status.setText("Loading…")
+            # One uncached request among those that arrive meanwhile wins.
+            self._refresh_again_cached = bool(use_cache) and (
+                self._refresh_again_cached or not self._refresh_again)
             self._refresh_again = True
             return
         if self.current_mode() == self.OTHER:
@@ -596,8 +690,35 @@ class SecondPane(QWidget):
             clone = self._model.clone_for_worker()
         clone.bucket = bucket
 
+        # The same cap as the main listing: uncapped, a prefix with a
+        # million direct children was walked to its end and built as rows.
+        limit = self._listing_limit()
+        cache = self._listing_cache()
+        key = self._listing_cache_key(bucket, prefix, limit)
+        if cache is not None:
+            if use_cache:
+                cached = cache.get(key)
+                if cached is not None:
+                    self._listing_for = self.view_target()
+                    self._refresh_again = False
+                    self._show_listing(cached["items"], cached["truncated"],
+                                       cached=True)
+                    return
+            else:
+                cache.discard(key)
+        self._listing_cache_slot = (
+            key, getattr(self._mw, "_listing_cache_generation", 0))
+
         def _list(_w):
-            return clone.list(prefix)
+            # No keyword when there is no cap, so a model that only knows
+            # list(prefix) still lists.
+            listed = _Listed(clone.list(prefix, max_items=limit) if limit
+                             else clone.list(prefix))
+            listed.truncated = bool(
+                getattr(clone, "last_listing_truncated", False))
+            listed.marker = str(
+                getattr(clone, "last_listing_marker", "") or "")
+            return listed
 
         if self._listing_for != self.view_target():
             self._show([])
@@ -643,9 +764,16 @@ class SecondPane(QWidget):
             # Stale, or superseded by a refresh asked for while it ran.
             # Shown, stale rows would be resolved under the new location --
             # keys that were never listed there.
+            # A plain stale result is a move elsewhere, which may be served
+            # from the cache; a refresh asked for meanwhile says itself.
+            again_cached = (self._refresh_again_cached
+                            if self._refresh_again else True)
             self._listing_for = None
             self._refresh_again = False
-            self.refresh()
+            if again_cached:
+                self._refresh_moving()
+            else:
+                self.refresh()
             return
         if exc is not None:
             # _show writes the folder/file count into the status line, so
@@ -653,15 +781,29 @@ class SecondPane(QWidget):
             self._show([])
             self.status.setText(f"Could not list: {exc}")
             return
-        rows = []
-        self._modified = {}
-        for item in result or []:
-            rows.append((item.name, item.type_ == FSObjectType.FOLDER,
-                         int(item.size or 0)))
-            try:
-                self._modified[item.name] = as_epoch(item.modified)
-            except Exception:
-                pass
+        items = list(result or [])
+        truncated = bool(getattr(result, "truncated", False))
+        marker = getattr(result, "marker", "")
+        slot = getattr(self, "_listing_cache_slot", None)
+        self._listing_cache_slot = None
+        if slot is not None:
+            window = getattr(self, "_mw", None)
+            cache = self._listing_cache()
+            # Kept only if nothing was invalidated while it was in flight.
+            if cache is not None and slot[1] == getattr(
+                    window, "_listing_cache_generation", 0):
+                _mode, _other, bucket, prefix = self.view_target()
+                cache.put(slot[0], dict(
+                    bucket=bucket, prefix=prefix, items=items,
+                    truncated=truncated, marker=marker))
+        rows, self._modified = _listing_rows(items)
+        self._status_note = _listing_note(len(rows), truncated)
+        self._show(rows)
+
+    def _show_listing(self, items, truncated, cached=False):
+        """Rows for a remote listing, and what the status line owes it."""
+        rows, self._modified = _listing_rows(items)
+        self._status_note = _listing_note(len(rows), truncated, cached)
         self._show(rows)
 
     def _show(self, rows):
@@ -682,7 +824,8 @@ class SecondPane(QWidget):
             self.model.appendRow(cells)
         folders = sum(1 for _n, is_dir, _s in self._entries if is_dir)
         self.status.setText(
-            f"{folders} folder(s), {len(self._entries) - folders} file(s)")
+            f"{folders} folder(s), {len(self._entries) - folders} file(s)"
+            + (f" ({self._status_note})" if self._status_note else ""))
 
     def shutdown(self):
         self._closed = True

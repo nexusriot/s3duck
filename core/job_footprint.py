@@ -22,6 +22,8 @@ import os
 import sys
 from dataclasses import dataclass, field
 
+from core.bucket_names import may_be_same_bucket
+
 
 # Above this many spans per (bucket, mode) the job is summarised by its
 # common prefix: comparing two 10 000-row jobs pairwise would be 10^8 checks
@@ -133,7 +135,9 @@ def _spans(method, job, bucket):
                 r((bucket, _folder_key(key, True), _READ))
                 loc((_norm_local(folder_path), _WRITE))
     elif method == "zip_download":
-        for zip_path, _base, key, is_folder in job:
+        for row in job:
+            # A row may carry the object's size as a fifth field.
+            zip_path, _base, key, is_folder = tuple(row)[:4]
             r((bucket, _folder_key(key, is_folder), _READ))
             loc((_norm_local(zip_path), _WRITE))
     elif method == "delete":
@@ -161,11 +165,16 @@ def _spans(method, job, bucket):
             else:
                 return None, None
     elif method in ("set_tags", "set_storage_class", "set_content_type",
-                    "restore"):
+                    "restore", "set_metadata", "set_acl", "set_legal_hold",
+                    "set_retention"):
         for row in job:
             key, is_folder = tuple(row)[:2]
             r((bucket, _folder_key(key, is_folder), _WRITE))
-    elif method in ("undelete", "restore_versions"):
+    elif method == "download_versions":
+        for key, _version, local_path, _size in job:
+            r((bucket, str(key or ""), _READ))
+            loc((_norm_local(local_path), _WRITE))
+    elif method in ("undelete", "restore_versions", "purge_versions"):
         for row in job:
             r((bucket, str(tuple(row)[0] or ""), _WRITE))
     elif method in ("delete_buckets", "empty_buckets"):
@@ -205,7 +214,8 @@ def overlap(a: Footprint, b: Footprint):
         for bucket_b, key_b, mode_b in b.remote:
             if mode_a == _READ and mode_b == _READ:
                 continue
-            if bucket_a == bucket_b and _keys_overlap(key_a, key_b):
+            if (may_be_same_bucket(bucket_a, bucket_b)
+                    and _keys_overlap(key_a, key_b)):
                 shorter = key_a if len(key_a) <= len(key_b) else key_b
                 return ("remote", f"{bucket_a}/{shorter}")
     for path_a, mode_a in a.local:

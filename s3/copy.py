@@ -5,6 +5,7 @@ import botocore.exceptions
 import copy
 import threading
 from boto3.s3.transfer import TransferConfig
+from core.bucket_names import may_be_same_bucket
 from core.errors import ArchivedObject, TransferCancelled
 from s3.common import (
     _BotoProgressAdapter, _CopySourceReader, drop_unsendable_checksum_args,
@@ -110,7 +111,8 @@ class CopyMixin:
         classes.
         """
         storage_class = str(storage_class or "").upper()
-        if not storage_class or storage_class == "STANDARD":
+        if storage_class in ("", "STANDARD", "EXPRESS_ONEZONE"):
+            # The last exists only in a directory bucket, which has no other.
             return {}
         return {"StorageClass": storage_class}
 
@@ -217,30 +219,40 @@ class CopyMixin:
         source = prefix_of(src_prefix)
         target = prefix_of(dst_prefix)
         copied = []
-        for key, _size in self.get_keys(source, log_fn=log_fn):
+        lock = threading.Lock()
+
+        def _copy_one(item):
+            key, _size = item
             if cancel_event is not None and cancel_event.is_set():
                 raise TransferCancelled("cancelled")
             if not key:
-                continue
+                return
             rel = key[len(source):] if key.startswith(source) else ""
             if not rel:
                 if key == source and key.endswith("/"):
                     if target:
                         dst_model.create_folder(target, log_fn=log_fn)
-                    copied.append(key)
-                continue
+                    with lock:
+                        copied.append(key)
+                return
             # Only an EMPTY key ending in "/" is a folder marker. S3 allows
             # one with a body, and recreating that as an empty placeholder
             # "copied" it as nothing -- after which a move deleted the
             # original, the key being in the manifest.
             if key.endswith("/") and not int(_size or 0):
                 dst_model.create_folder(target + rel, log_fn=log_fn)
+            else:
+                self.copy_to_model(
+                    key, dst_model, target + rel, progress_cb=progress_cb,
+                    cancel_event=cancel_event, log_fn=log_fn)
+            with lock:
                 copied.append(key)
-                continue
-            self.copy_to_model(
-                key, dst_model, target + rel, progress_cb=progress_cb,
-                cancel_event=cancel_event, log_fn=log_fn)
-            copied.append(key)
+
+        # As many objects at once as a download or an upload of the same
+        # folder would move; one at a time, a wide prefix took as long as
+        # its object count times a round trip.
+        run_parallel(self.get_keys(source, log_fn=log_fn), _copy_one,
+                     self.parallel_files, cancel_event=cancel_event)
         return copied
 
     def _stream_copy(self, src_key: str, dst_key: str, dst_bucket: str,
@@ -420,7 +432,13 @@ class CopyMixin:
         source_etag = head.get("ETag") or ""
         if not source_etag and version in (None, "", "null"):
             raise ValueError("A multipart copy needs a source ETag or version ID")
-        part = self.copy_part_size(size, self.multipart_chunksize_bytes)
+        # Not the upload part size: no byte of this object passes through
+        # this machine, so a small part buys nothing and costs a PUT-priced
+        # request each. At 8 MiB a 100 GiB copy was 10,000 of them.
+        part = self.copy_part_size(
+            size, max(int(self.multipart_chunksize_bytes),
+                      int(getattr(self, "server_copy_part_bytes",
+                                  self.SERVER_COPY_PART_BYTES))))
         total_parts = max(1, (size + part - 1) // part)
         copy_source = {"Bucket": src_bucket, "Key": src_key}
         if source_version_id:
@@ -439,7 +457,8 @@ class CopyMixin:
         # new one's last -- and a move then deleted the source.
         pin = {"CopySourceIfMatch": source_etag} if source_etag else {}
 
-        upload_id = self.client.create_multipart_upload(
+        writer = self._copy_client(dst_bucket)
+        upload_id = writer.create_multipart_upload(
             Bucket=dst_bucket, Key=dst_key, **create
         )["UploadId"]
         parts = {}
@@ -450,7 +469,7 @@ class CopyMixin:
                 raise TransferCancelled("cancelled")
             start = (number - 1) * part
             end = min(start + part, size) - 1
-            resp = self.client.upload_part_copy(
+            resp = writer.upload_part_copy(
                 Bucket=dst_bucket, Key=dst_key, UploadId=upload_id,
                 PartNumber=number, CopySource=copy_source,
                 CopySourceRange=f"bytes={start}-{end}", **pin,
@@ -468,7 +487,7 @@ class CopyMixin:
                          self.transfer_concurrency, cancel_event=cancel_event)
             if cancel_event is not None and cancel_event.is_set():
                 raise TransferCancelled("cancelled")
-            self.client.complete_multipart_upload(
+            writer.complete_multipart_upload(
                 Bucket=dst_bucket, Key=dst_key, UploadId=upload_id,
                 MultipartUpload={"Parts": [parts[n] for n in sorted(parts)]},
             )
@@ -478,7 +497,7 @@ class CopyMixin:
             # leaving them behind would only bill for an upload that nobody
             # is coming back to finish.
             try:
-                self.client.abort_multipart_upload(
+                writer.abort_multipart_upload(
                     Bucket=dst_bucket, Key=dst_key, UploadId=upload_id)
             except Exception:
                 pass
@@ -552,6 +571,11 @@ class CopyMixin:
         if (dst_bucket or self.bucket) != self.bucket:
             return {}
         if size is not None and int(size) > self.MAX_SINGLE_COPY_BYTES:
+            return {}
+        if not getattr(self, "preserve_copy_encryption", True):
+            # The user's choice, per profile: no object here is under a key
+            # of its own, so the bucket default IS each object's encryption
+            # and the HEAD would only confirm it, once per object.
             return {}
         return self._head_for_rewrite(src_key)
 
@@ -653,7 +677,7 @@ class CopyMixin:
             # MetadataDirective is COPY by default and nothing here replaces
             # metadata, but saying it is the belt and braces
             # change_storage_class() wears for the same request.
-            self.client.copy_object(
+            self._copy_client(dst_bucket).copy_object(
                 CopySource=copy_source, Bucket=dst_bucket, Key=dst_key,
                 **(dict(named, MetadataDirective="COPY") if named else {}))
 
@@ -726,7 +750,7 @@ class CopyMixin:
         """Copy a prefix and return exactly the source keys copied."""
         self._guard_write()
         dst_bucket = dst_bucket or self.bucket
-        if dst_bucket == self.bucket:
+        if may_be_same_bucket(dst_bucket, self.bucket):
             sp = src_prefix if src_prefix.endswith("/") else src_prefix + "/"
             dp = dst_prefix if dst_prefix.endswith("/") else dst_prefix + "/"
             # A destination inside the source would nest the tree into itself;

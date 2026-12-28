@@ -26,11 +26,13 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
+import boto3.session
 import botocore.client
 from PyQt6.QtCore import QCoreApplication
 
 import s3duck_cli
 from core.point_in_time import plan_point_in_time, restore_job
+from core.transfer_jobs import _build_upload_job_for_path
 from tests.e2e.harness import make_model, purge_bucket, unique_bucket
 from workers.transfer import Worker
 
@@ -47,11 +49,27 @@ def _counting(self, operation_name, api_params):
 
 botocore.client.BaseClient._make_api_call = _counting
 
+# Client constructions, counted the same way: each one is tens of
+# milliseconds of CPU and then a cold connection pool, and no request count
+# shows it.
+_clients_built = [0]
+_original_client = boto3.session.Session.client
+
+
+def _counting_client(self, *args, **kwargs):
+    with _lock:
+        _clients_built[0] += 1
+    return _original_client(self, *args, **kwargs)
+
+
+boto3.session.Session.client = _counting_client
+
 
 class Measure:
     def __enter__(self):
         with _lock:
             _counts.clear()
+            _clients_built[0] = 0
         self.t0 = time.monotonic()
         return self
 
@@ -59,6 +77,7 @@ class Measure:
         self.seconds = time.monotonic() - self.t0
         with _lock:
             self.counts = dict(_counts)
+            self.clients = _clients_built[0]
         return False
 
 
@@ -127,6 +146,7 @@ class Bench:
                 name, m, note = result
                 self.results.append({"name": name, "seconds": round(m.seconds, 2),
                                      "requests": sum(m.counts.values()),
+                                     "clients": m.clients,
                                      "ops": m.counts, "note": note})
             except Exception as exc:  # report and continue
                 self.results.append({"name": fn.__name__, "error": repr(exc)})
@@ -459,6 +479,209 @@ def point_in_time_rollback(b):
         purge_bucket(b.setup_client, name)
 
 
+# What the worker-only scenarios above cannot see.
+# Serial loops (latency, not requests), the dialogs' own traffic, and the
+# listings the window makes around a job before the worker starts.
+
+
+@scenario
+def open_bucket_cached_binding(b):
+    """A bucket opened a second time: the binding is known, the clone warm."""
+    model = b.model()
+    with Measure() as m:
+        clone = model.clone_for_worker()
+        clone.enter_bucket(b.bucket)
+        clone.list("")
+    return "open bucket, cached binding (bind + list)", m, ""
+
+
+@scenario
+def move_200_files(b):
+    b.seed("mv-src/", 200, size=256)
+    model = b.model()
+    job = [(f"mv-src/o{i:05d}", f"mv-dst/o{i:05d}", False, None, None)
+           for i in range(200)]
+    with Measure() as m:
+        _worker(model, "move", job)
+    return "move 200 selected files", m, ""
+
+
+@scenario
+def storage_class_mixed_folder(b):
+    """Half the folder is already in the target class."""
+    body = os.urandom(64)
+    with ThreadPoolExecutor(16) as pool:
+        list(pool.map(lambda i: b.setup_client.put_object(
+            Bucket=b.bucket, Key=f"classes/o{i:04d}", Body=body,
+            StorageClass="STANDARD" if i % 2 else "REDUCED_REDUNDANCY"),
+            range(100)))
+    model = b.model()
+    worker = Worker(model, [("classes/", True, "STANDARD")])
+    worker.error.connect(lambda _msg: None)
+    with Measure() as m:
+        worker.set_storage_class()
+    return "storage class -> STANDARD, 100 objects, 50 there", m, ""
+
+
+@scenario
+def glacier_restore_folder(b):
+    """A folder of STANDARD objects: nothing in it can be restored."""
+    model = b.model()
+    worker = Worker(model, [("classes/", True, 7, "Standard")])
+    worker.error.connect(lambda _msg: None)
+    with Measure() as m:
+        worker.restore()
+    return "Glacier restore on a folder of 100 (none archived)", m, ""
+
+
+@scenario
+def tag_200_objects(b):
+    model = b.model()
+    job = [("mv-dst/", True, {"team": "bench"}, [], False)]
+    with Measure() as m:
+        _worker(model, "set_tags", job)
+    return "tag 200 objects (folder)", m, ""
+
+
+@scenario
+def versions_of_key_with_siblings(b):
+    """Versions of "app" while 1,500 siblings start with the same name."""
+    name = unique_bucket("benchs")
+    b.setup_client.create_bucket(Bucket=name)
+    try:
+        b.setup_client.put_bucket_versioning(
+            Bucket=name, VersioningConfiguration={"Status": "Enabled"})
+        for _ in range(3):
+            b.setup_client.put_object(Bucket=name, Key="logs/app", Body=b"v")
+        with ThreadPoolExecutor(16) as pool:
+            list(pool.map(lambda i: b.setup_client.put_object(
+                Bucket=name, Key=f"logs/app.{i:05d}", Body=b"s"),
+                range(1500)))
+        model = make_model(bucket=name)
+        model.enter_bucket(name)
+        with Measure() as m:
+            versions = model.list_object_versions("logs/app")
+        assert len(versions) == 3, len(versions)
+        return "versions of a key with 1500 siblings", m, ""
+    finally:
+        purge_bucket(b.setup_client, name)
+
+
+_SETTINGS_READERS = (
+    "get_bucket_versioning_status", "get_bucket_lifecycle", "get_bucket_cors",
+    "get_bucket_policy", "get_bucket_policy_status", "get_bucket_encryption",
+    "get_bucket_tags", "get_bucket_website", "get_bucket_notifications",
+    "get_bucket_acceleration", "get_object_lock_configuration",
+    "get_public_access_block", "get_bucket_logging",
+)
+
+
+def _read_settings(model, names, workers):
+    def _one(name):
+        try:
+            getattr(model, name)()
+        except Exception:
+            pass    # a backend without the document is part of the picture
+    with ThreadPoolExecutor(workers) as pool:
+        list(pool.map(_one, names))
+
+
+@scenario
+def bucket_settings_open(b):
+    """Every document the settings dialog reads, the way it reads them."""
+    model = b.model()
+    with Measure() as m:
+        _read_settings(model, _SETTINGS_READERS, 6)
+    return "bucket settings: open (13 documents, 6 at once)", m, ""
+
+
+@scenario
+def bucket_settings_save(b):
+    """Save one document, then re-read that one alone."""
+    model = b.model()
+    with Measure() as m:
+        model.put_bucket_tags({"bench": "1"})
+        model.get_bucket_tags()
+    return "bucket settings: save tags + re-read tags", m, ""
+
+
+@scenario
+def incomplete_uploads_scan(b):
+    for i in range(20):
+        upload = b.setup_client.create_multipart_upload(
+            Bucket=b.bucket, Key=f"partial/u{i:02d}")
+        b.setup_client.upload_part(
+            Bucket=b.bucket, Key=f"partial/u{i:02d}", PartNumber=1,
+            UploadId=upload["UploadId"], Body=os.urandom(1024))
+    model = b.model()
+    with Measure() as m:
+        found = model.list_multipart_uploads(with_sizes=True)
+    return "incomplete uploads scan (20 pending)", m, f"{len(found)} found"
+
+
+@scenario
+def gui_folder_download(b):
+    """The window's pre-flight listing, handed to the worker."""
+    model = b.model()
+    out = os.path.join(b.tmp, "dl-gui")
+    os.makedirs(out, exist_ok=True)
+    with Measure() as m:
+        listed = list(model.get_keys("tree/"))         # the pre-flight
+        worker = Worker(model, [("tree/", None, 0, out)])
+        worker.prelisted = {0: listed}
+        errors = []
+        worker.error.connect(errors.append)
+        worker.download()
+        assert not errors, errors
+    return "GUI folder download of 120 (pre-flight + worker)", m, ""
+
+
+@scenario
+def zip_50_files(b):
+    model = b.model()
+    # The first twenty were removed by the sync --delete scenario above.
+    keys = sorted(b.small)[60:110]
+    target = os.path.join(b.tmp, "bench.zip")
+    job = [(target, "tree/", key, False, 2048) for key in keys]
+    with Measure() as m:
+        _worker(model, "zip_download", job)
+    return "zip of 50 selected files", m, ""
+
+
+@scenario
+def empty_versioned_bucket(b):
+    name = unique_bucket("benche")
+    b.setup_client.create_bucket(Bucket=name)
+    try:
+        b.setup_client.put_bucket_versioning(
+            Bucket=name, VersioningConfiguration={"Status": "Enabled"})
+        body = os.urandom(32)
+        with ThreadPoolExecutor(16) as pool:
+            list(pool.map(lambda i: b.setup_client.put_object(
+                Bucket=name, Key=f"e/f{i:05d}", Body=body), range(1500)))
+        model = make_model(bucket=name)
+        model.enter_bucket(name)
+        with Measure() as m:
+            model.empty_bucket(name)
+        left = b.setup_client.list_object_versions(Bucket=name)
+        assert not left.get("Versions") and not left.get("DeleteMarkers")
+        return "empty a versioned bucket of 1500", m, ""
+    finally:
+        purge_bucket(b.setup_client, name)
+
+
+@scenario
+def upload_tree_50_dirs(b):
+    root = os.path.join(b.tmp, "wide")
+    _write_tree(root, {f"d{d:02d}/f{i}.bin": 512
+                       for d in range(50) for i in range(2)})
+    model = b.model()
+    job = _build_upload_job_for_path(root, "wide-up/")
+    with Measure() as m:
+        _worker(model, "upload", job)
+    return "upload a tree of 50 directories (100 files)", m, ""
+
+
 @scenario
 def delete_big_folder(b):
     model = b.model()
@@ -494,7 +717,8 @@ def main():
             continue
         ops = ", ".join(f"{k}={v}" for k, v in sorted(r["ops"].items()))
         print(f"{r['name']:<{width}}  {r['requests']:>5} req  "
-              f"{r['seconds']:>7.2f}s  {ops}  {r['note']}")
+              f"{r['seconds']:>7.2f}s  {r['clients']:>2} cli  "
+              f"{ops}  {r['note']}")
     if args.json:
         with open(args.json, "w") as handle:
             json.dump(results, handle, indent=1)

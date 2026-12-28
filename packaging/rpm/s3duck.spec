@@ -27,9 +27,11 @@ Requires:       python3-urllib3
 Requires:       python3-pyqt6
 Requires:       qt6-qtsvg
 # Imported behind a guard: keyring is one of three places the credential key
-# can live; awscrt adds the CRC32C/CRC64NVME upload checksums.
+# can live; awscrt adds the CRC32C/CRC64NVME upload checksums; PyNaCl
+# encrypted vaults.
 Recommends:     python3-keyring
 Recommends:     python3-awscrt
+Recommends:     python3-pynacl
 
 # The payload is source, not a Python distribution: nothing to byte-compile,
 # no shebangs in it to mangle, no debuginfo for noarch.

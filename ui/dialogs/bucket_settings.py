@@ -3,6 +3,7 @@ Object Lock for one bucket.
 """
 
 import json
+import threading
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
@@ -17,19 +18,26 @@ from core.lifecycle import (
 from core.upload_rules import format_tag_lines, parse_tag_lines
 from core.policy_templates import grants_public_access, merge_statements
 from core.replication import describe_replication_rule
-from model import Model as DataModel
+from core.tiering import (
+    OWNERSHIP_EFFECTS, OWNERSHIP_LABELS, OWNERSHIP_MODES,
+    ownership_consequence,
+)
+from model import Model as DataModel, run_parallel
 from s3.access import PUBLIC_ACCESS_FLAGS
 from ui.dialogs.access import PolicyTemplateDialog
+from ui.dialogs.lifecycle_preview import LifecyclePreviewDialog
+from ui.dialogs.tiering import TieringTab
 from utils import run_with_progress
 
 
 class LifecycleRuleDialog(QDialog):
     """One lifecycle rule: what it covers and what it does."""
 
-    def __init__(self, parent, rule=None):
+    def __init__(self, parent, rule=None, model=None):
         super().__init__(parent)
         self.setWindowTitle("Lifecycle rule")
         self.setMinimumWidth(460)
+        self._model = model
         # The rule as it was, so OK can rewrite only what the form controls.
         self._base = dict(rule) if rule else None
         rule = dict(rule or {})
@@ -116,6 +124,12 @@ class LifecycleRuleDialog(QDialog):
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok
             | QDialogButtonBox.StandardButton.Cancel)
+        self._btn_preview = buttons.addButton(
+            "Preview…", QDialogButtonBox.ButtonRole.ActionRole)
+        self._btn_preview.setToolTip(
+            "Count what this rule would act on, without saving it")
+        self._btn_preview.setVisible(model is not None)
+        self._btn_preview.clicked.connect(lambda: self.preview())
         buttons.accepted.connect(self._accept)
         buttons.rejected.connect(self.reject)
 
@@ -132,6 +146,16 @@ class LifecycleRuleDialog(QDialog):
             QMessageBox.warning(self, "Lifecycle rule", str(exc))
             return
         self.accept()
+
+    def preview(self):
+        """Count what the rule as it stands in the form would hit."""
+        try:
+            rule = self.rule()
+        except ValueError as exc:
+            QMessageBox.warning(self, "Lifecycle rule", str(exc))
+            return False
+        LifecyclePreviewDialog(self, self._model, rule).exec()
+        return True
 
     def rule(self) -> dict:
         return DataModel.build_lifecycle_rule(
@@ -154,6 +178,71 @@ class LifecycleRuleDialog(QDialog):
 
     def result_rule(self):
         return self._rule
+
+
+# Documents an endpoint answered NotImplemented for, with what the read came
+# to: ``{endpoint: {document: ("value" | "error", payload)}}``. An
+# S3-compatible server does not grow an API while the app is open, so each
+# is asked once per session rather than every time the dialog opens.
+_UNSUPPORTED = {}
+_UNSUPPORTED_LOCK = threading.Lock()
+# How many documents are read at once.
+READ_WORKERS = 6
+
+
+def _endpoint_key(model) -> str:
+    """The endpoint a model's profile points at ("" is AWS's own)."""
+    for attr in ("profile_endpoint_url", "endpoint_url"):
+        value = getattr(model, attr, "")
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
+def _watch_not_implemented(model):
+    """
+    Note which document reads the server refuses as NotImplemented.
+
+    Most getters fold that answer into "nothing configured", so the result
+    alone cannot tell it from an empty document; the client's own after-call
+    event can. The handler runs on whichever thread made the call, and only
+    counts calls made while that thread has named the document it is
+    reading — the client may be shared with other work.
+
+    Returns ``(seen, reading, close)``: the set of refused documents,
+    ``reading(name)`` to say what this thread is about to read (None when
+    done), and ``close()`` to stop listening.
+    """
+    seen = set()
+    current = threading.local()
+    token = object()
+
+    def _after_call(parsed=None, **_kwargs):
+        name = getattr(current, "name", None)
+        code = ((parsed or {}).get("Error") or {}).get("Code", "")
+        if name and code == "NotImplemented":
+            seen.add(name)
+
+    def reading(name):
+        current.name = name
+
+    try:
+        events = model.client.meta.events
+        events.register("after-call.s3", _after_call, unique_id=token)
+    except Exception:
+        # A stand-in model, or a client that could not be built: the reads
+        # report that themselves.
+        events = None
+
+    def close():
+        if events is not None:
+            try:
+                events.unregister(
+                    "after-call.s3", _after_call, unique_id=token)
+            except Exception:
+                pass
+
+    return seen, reading, close
 
 
 class BucketSettingsDialog(QDialog):
@@ -182,6 +271,9 @@ class BucketSettingsDialog(QDialog):
         # never written.
         self._loaded_encryption = None
         self._loaded_tags_text = None
+        # The last payload rendered, so a save re-reads its own document and
+        # the rest is drawn again from here.
+        self._payload = {}
 
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_lifecycle(), "Lifecycle")
@@ -194,6 +286,10 @@ class BucketSettingsDialog(QDialog):
         self.tabs.addTab(self._build_logging(), "Logging")
         self.tabs.addTab(self._build_replication(), "Replication")
         self.tabs.addTab(self._build_lock(), "Object Lock")
+        self._tiering = TieringTab(
+            main_window, model, self._writable,
+            lambda: self.reload(["tiering"]))
+        self.tabs.addTab(self._tiering, "Archive tiers")
 
         close_btn = QPushButton("Close")
         close_btn.clicked.connect(self.reject)
@@ -219,6 +315,11 @@ class BucketSettingsDialog(QDialog):
         self._btn_edit = QPushButton("Edit…")
         self._btn_remove = QPushButton("Remove")
         self._btn_save = QPushButton("Save to bucket")
+        # Reading is all it does, so a read-only profile has it too.
+        self._btn_preview_rule = QPushButton("Preview…")
+        self._btn_preview_rule.setToolTip(
+            "Count what the selected rule would act on now")
+        self._btn_preview_rule.clicked.connect(lambda: self.preview_rule())
         self._btn_add.clicked.connect(self._add_rule)
         self._btn_edit.clicked.connect(self._edit_rule)
         self._btn_remove.clicked.connect(self._remove_rule)
@@ -230,6 +331,7 @@ class BucketSettingsDialog(QDialog):
         buttons = QHBoxLayout()
         for button in (self._btn_add, self._btn_edit, self._btn_remove):
             buttons.addWidget(button)
+        buttons.addWidget(self._btn_preview_rule)
         buttons.addStretch(1)
         buttons.addWidget(self._btn_save)
 
@@ -460,8 +562,9 @@ class BucketSettingsDialog(QDialog):
         except Exception as exc:
             QMessageBox.critical(self, "Bucket settings", str(exc))
             return
-        self._bucket_status.setText("Saved.")
-        self.reload()
+        self.reload([name for name, changed in (
+            ("encryption", encryption_changed), ("tags", tags_changed),
+            ("acceleration", acceleration_changed)) if changed])
 
     def _save_website(self):
         if not self._readable.get("website"):
@@ -475,8 +578,7 @@ class BucketSettingsDialog(QDialog):
         except Exception as exc:
             QMessageBox.critical(self, "Website hosting", str(exc))
             return
-        self._site_status.setText("Saved.")
-        self.reload()
+        self.reload(["website"])
 
     def _build_access(self):
         page = QWidget()
@@ -516,9 +618,80 @@ class BucketSettingsDialog(QDialog):
             "grant take effect, so the save asks first."))
         layout.addLayout(form)
         layout.addWidget(self._pab_status)
-        layout.addStretch(1)
         layout.addLayout(row)
+        layout.addSpacing(12)
+        layout.addWidget(QLabel("<b>Object Ownership</b>"))
+        self._ownership_was = None
+        self._ownership = QComboBox()
+        for mode in OWNERSHIP_MODES:
+            self._ownership.addItem(OWNERSHIP_LABELS[mode], mode)
+        self._ownership.currentIndexChanged.connect(
+            lambda: self._describe_ownership())
+        self._ownership_effect = QLabel("")
+        self._ownership_effect.setWordWrap(True)
+        self._ownership_status = QLabel("")
+        self._ownership_status.setWordWrap(True)
+        self._btn_ownership_save = QPushButton("Save Object Ownership")
+        self._btn_ownership_save.clicked.connect(
+            lambda: self.save_object_ownership())
+        ownership_row = QHBoxLayout()
+        ownership_row.addWidget(self._ownership, 1)
+        ownership_row.addWidget(self._btn_ownership_save)
+        layout.addLayout(ownership_row)
+        layout.addWidget(self._ownership_effect)
+        layout.addWidget(self._ownership_status)
+        layout.addStretch(1)
         return page
+
+    def _describe_ownership(self):
+        self._ownership_effect.setText(
+            OWNERSHIP_EFFECTS.get(self._ownership.currentData(), ""))
+
+    def _apply_ownership(self, payload):
+        """Render Object Ownership; unread or unknown is not editable."""
+        error = payload.get("ownership_error")
+        mode = str(payload.get("ownership") or "")
+        index = self._ownership.findData(mode)
+        known = not error and (not mode or index >= 0)
+        self._ownership_was = mode if known else None
+        self._ownership.setCurrentIndex(index)
+        self._describe_ownership()
+        for widget in (self._ownership, self._btn_ownership_save):
+            widget.setEnabled(bool(self._writable and known))
+        if error:
+            text = f"Could not read it, so it cannot be saved from here: {error}"
+        elif not known:
+            text = f"It is {mode}, which this dialog cannot edit."
+        elif not mode:
+            text = "Not set: the bucket behaves as Object writer."
+        else:
+            text = ""
+        self._ownership_status.setText(text)
+
+    def save_object_ownership(self):
+        if not self._btn_ownership_save.isEnabled() or \
+                self._ownership_was is None:
+            return False
+        mode = self._ownership.currentData()
+        if not mode or mode == self._ownership_was:
+            self._ownership_status.setText("Nothing changed.")
+            return False
+        if QMessageBox.question(
+                self, "Object Ownership",
+                f"Set {self._model.bucket} to {OWNERSHIP_LABELS[mode]}?\n\n"
+                f"{ownership_consequence(self._ownership_was, mode)}") \
+                != QMessageBox.StandardButton.Yes:
+            return False
+        clone = self._model.clone_for_worker()
+        _result, exc = run_with_progress(
+            self, "Saving Object Ownership…",
+            lambda _w: clone.put_object_ownership(mode, log_fn=self._mw.log))
+        if exc is not None:
+            QMessageBox.critical(self, "Object Ownership", str(exc))
+            return False
+        # Read back after a cancel too: the request may well have landed.
+        self.reload(["ownership"])
+        return True
 
     def _build_logging(self):
         page = QWidget()
@@ -582,72 +755,152 @@ class BucketSettingsDialog(QDialog):
     # Every document read_documents fetches, in the order it fetches them.
     DOCUMENTS = ("lifecycle", "cors", "policy", "lock", "encryption", "tags",
                  "website", "events", "acceleration", "public_access",
-                 "logging", "replication")
+                 "logging", "replication", "ownership", "tiering")
 
-    @staticmethod
-    def read_documents(model) -> dict:
-        """
-        Fetch all four bucket documents, each failure kept beside its own key.
+    # The getter behind each document. "policy_status" is not a tab of its
+    # own: it is read with the policy it describes, and a failure is blank.
+    GETTERS = {
+        "lifecycle": "get_bucket_lifecycle",
+        "cors": "get_bucket_cors",
+        "policy": "get_bucket_policy",
+        "lock": "get_object_lock_configuration",
+        "encryption": "get_bucket_encryption",
+        "tags": "get_bucket_tags",
+        "website": "get_bucket_website",
+        "events": "get_bucket_notifications",
+        "acceleration": "get_bucket_acceleration",
+        "public_access": "get_public_access_block",
+        "logging": "get_bucket_logging",
+        "replication": "get_bucket_replication",
+        "ownership": "get_object_ownership",
+        "tiering": "list_tiering_configurations",
+        "policy_status": "get_bucket_policy_status",
+    }
 
-        One dict rather than four calls from the UI thread: this is five round
-        trips, and a dialog that blocks for them is the thing every other
-        network path in this app already avoids.
+    @classmethod
+    def read_documents(cls, model, names=None) -> dict:
         """
+        Fetch the bucket documents, each failure kept beside its own key.
+
+        One dict rather than a call per tab from the UI thread, and read
+        READ_WORKERS at a time: fifteen round trips in a row is what made
+        the dialog slow to open. *names* limits the read to those documents
+        (a save re-reads only what it wrote). A document this endpoint has
+        already answered NotImplemented for is not asked again.
+        """
+        wanted = list(cls.GETTERS) if names is None else [
+            name for name in cls.GETTERS if name in set(names)]
+        if "policy" in wanted and "policy_status" not in wanted:
+            wanted.append("policy_status")
+        endpoint = _endpoint_key(model)
+        with _UNSUPPORTED_LOCK:
+            known = dict(_UNSUPPORTED.get(endpoint) or {})
         out = {}
-        for name, fetch in (
-            ("lifecycle", model.get_bucket_lifecycle),
-            ("cors", model.get_bucket_cors),
-            ("policy", model.get_bucket_policy),
-            ("lock", model.get_object_lock_configuration),
-            ("encryption", model.get_bucket_encryption),
-            ("tags", model.get_bucket_tags),
-            ("website", model.get_bucket_website),
-            ("events", model.get_bucket_notifications),
-            ("acceleration", model.get_bucket_acceleration),
-            ("public_access", model.get_public_access_block),
-            ("logging", model.get_bucket_logging),
-            ("replication", model.get_bucket_replication),
-        ):
-            try:
-                out[name] = fetch()
-            except Exception as exc:
-                out[name] = None
-                out[name + "_error"] = str(exc)
+        lock = threading.Lock()
+        refused, reading, stop_watching = _watch_not_implemented(model)
+
+        def _read(name):
+            if name in known:
+                kind, value = known[name]
+            else:
+                reading(name)
+                try:
+                    kind, value = "value", getattr(model, cls.GETTERS[name])()
+                except Exception as exc:
+                    kind, value = "error", str(exc)
+                finally:
+                    reading(None)
+            with lock:
+                if name == "policy_status":
+                    out[name] = value if kind == "value" else ""
+                elif kind == "value":
+                    out[name] = value
+                else:
+                    out[name] = None
+                    out[name + "_error"] = value
+                if name in refused:
+                    with _UNSUPPORTED_LOCK:
+                        _UNSUPPORTED.setdefault(endpoint, {})[name] = (
+                            kind, value)
+
         try:
-            out["policy_status"] = model.get_bucket_policy_status()
-        except Exception:
-            out["policy_status"] = ""
+            # Every failure is caught per document above, so nothing here
+            # stops the pool early.
+            run_parallel(wanted, _read, READ_WORKERS)
+        finally:
+            stop_watching()
         return out
 
-    def reload(self):
-        """Read all four documents off the UI thread and render them."""
+    def reload(self, names=None):
+        """
+        Read the documents off the UI thread and render them.
+
+        With *names*, only those are read again and only their tabs are
+        drawn: the others may hold edits that are not saved yet.
+        """
+        wanted = None if names is None else [
+            name for name in names if name in self.GETTERS]
+        if wanted is not None and not wanted:
+            return
         clone = self._model.clone_for_worker()
 
         def _read(_worker):
-            return self.read_documents(clone)
+            return self.read_documents(clone, wanted)
 
-        payload, exc = run_with_progress(
+        fresh, exc = run_with_progress(
             self, f"Reading settings for {self._model.bucket}…", _read)
-        if payload is None and exc is None:
+        if fresh is None and exc is None:
             # Cancelled. Returning here left every tab as it was — on first
             # open, empty and writable, so Save on the Lifecycle tab removed
             # rules the dialog had never read. Nothing read is nothing known.
-            payload = self.unread_payload("the read was cancelled")
+            fresh = self.unread_payload("the read was cancelled", wanted)
         elif exc is not None:
-            payload = self.unread_payload(str(exc))
-        self.apply_documents(payload)
+            fresh = self.unread_payload(str(exc), wanted)
+        if wanted is None:
+            payload = dict(fresh)
+        else:
+            # Only the documents asked for are replaced, error and all: one
+            # that could not be re-read is unread again, whatever it held.
+            payload = dict(self._payload)
+            for name in list(wanted) + (
+                    ["policy_status"] if "policy" in wanted else []):
+                payload.pop(name, None)
+                payload.pop(f"{name}_error", None)
+            payload.update(fresh)
+        self.apply_documents(payload, wanted)
 
     @classmethod
-    def unread_payload(cls, reason) -> dict:
-        """A read_documents result in which every document failed."""
-        return {f"{name}_error": str(reason) for name in cls.DOCUMENTS}
+    def unread_payload(cls, reason, names=None) -> dict:
+        """A read_documents result in which every document (or every one
+        of *names*) failed."""
+        return {f"{name}_error": str(reason) for name in cls.DOCUMENTS
+                if names is None or name in names}
 
-    def apply_documents(self, payload):
-        """Render what read_documents returned."""
+    def apply_documents(self, payload, names=None):
+        """Render what read_documents returned, or only *names* of it."""
         payload = dict(payload or {})
+        self._payload = dict(payload)
         self._readable = {name: not payload.get(f"{name}_error")
                           for name in self.DOCUMENTS}
+        for documents, render in (
+                (("lifecycle",), self._apply_lifecycle),
+                (("cors",), self._apply_cors),
+                (("policy", "policy_status"), self._apply_policy),
+                # One tab, saved by one button.
+                (("encryption", "tags", "acceleration"),
+                 self._apply_bucket_documents),
+                (("website",), self._apply_website),
+                (("events",), self._apply_events),
+                (("public_access",), self._apply_public_access),
+                (("logging",), self._apply_logging),
+                (("replication",), self._apply_replication),
+                (("ownership",), self._apply_ownership),
+                (("tiering",), self._apply_tiering),
+                (("lock",), self._apply_lock)):
+            if names is None or set(documents) & set(names):
+                render(payload)
 
+    def _apply_lifecycle(self, payload):
         if payload.get("lifecycle_error"):
             self._rules = []
             self._lifecycle_status.setText(
@@ -657,12 +910,14 @@ class BucketSettingsDialog(QDialog):
             self._lifecycle_status.setText(
                 "" if self._rules else "No lifecycle rules on this bucket.")
         self._refresh_rules()
+        self._btn_preview_rule.setEnabled(self._readable["lifecycle"])
         # An unread rule list is empty, not absent: adding one rule and
         # saving would replace every real rule with it.
         for button in (self._btn_add, self._btn_edit, self._btn_remove,
                        self._btn_save):
             button.setEnabled(self._writable and self._readable["lifecycle"])
 
+    def _apply_cors(self, payload):
         if payload.get("cors_error"):
             self._cors_text.setPlainText("")
             self._cors_status.setText(
@@ -677,6 +932,7 @@ class BucketSettingsDialog(QDialog):
         self._cors_text.setReadOnly(not cors_editable)
         self._btn_cors_save.setEnabled(cors_editable)
 
+    def _apply_policy(self, payload):
         if not self._readable["policy"]:
             self._policy_edit.setChecked(False)
         self._policy_edit.setEnabled(
@@ -698,9 +954,11 @@ class BucketSettingsDialog(QDialog):
                 (f"This bucket is {status}." if status else "")
                 + ("" if policy else " No bucket policy is set."))
 
-        self._apply_bucket_documents(payload)
-        self._apply_access_documents(payload)
+    def _apply_tiering(self, payload):
+        self._tiering.apply(payload.get("tiering"),
+                            payload.get("tiering_error") or "")
 
+    def _apply_lock(self, payload):
         if payload.get("lock_error"):
             self._lock_status.setText(
                 f"Could not read Object Lock: {payload['lock_error']}")
@@ -727,7 +985,7 @@ class BucketSettingsDialog(QDialog):
             "and a legal hold can be placed from the object's context menu.")
 
     def _apply_bucket_documents(self, payload):
-        """Render the encryption / tags / website / events tabs."""
+        """Render the encryption / tags / acceleration tab."""
         problems = [payload[name] for name in
                     ("encryption_error", "tags_error", "acceleration_error")
                     if payload.get(name)]
@@ -773,6 +1031,7 @@ class BucketSettingsDialog(QDialog):
         self._bucket_status.setText(
             "  ".join(problems) if problems else "")
 
+    def _apply_website(self, payload):
         website = dict(payload.get("website") or {})
         self._site_index.setText(website.get("index", ""))
         self._site_error.setText(website.get("error", ""))
@@ -789,6 +1048,7 @@ class BucketSettingsDialog(QDialog):
             self._site_status.setText(
                 "" if website else "Website hosting is not configured.")
 
+    def _apply_events(self, payload):
         if payload.get("events_error"):
             self._events.setText(
                 f"Could not read them: {payload['events_error']}")
@@ -804,15 +1064,12 @@ class BucketSettingsDialog(QDialog):
                 + (f"<br>&nbsp;&nbsp;{', '.join(names)}" if names else ""))
         self._events.setText("<br>".join(lines))
 
-    def _apply_access_documents(self, payload):
-        """Render the access, logging and replication tabs."""
+    def _apply_public_access(self, payload):
         # A tab whose read failed shows empty controls, and saving those
         # would write "everything off" over a setting nobody has seen.
         pab_read = not payload.get("public_access_error")
-        log_read = not payload.get("logging_error")
         for button in (self._btn_pab_save, self._btn_pab_remove):
             button.setEnabled(self._writable and pab_read)
-        self._btn_log_save.setEnabled(self._writable and log_read)
         for box in self._pab.values():
             box.setEnabled(self._writable and pab_read)
         if not pab_read:
@@ -828,6 +1085,9 @@ class BucketSettingsDialog(QDialog):
                 "Access applies, which this app cannot see."
                 if flags is None else "")
 
+    def _apply_logging(self, payload):
+        self._btn_log_save.setEnabled(
+            self._writable and not payload.get("logging_error"))
         logging = dict(payload.get("logging") or {})
         self._logging_was = logging
         self._log_bucket.setText(logging.get("target_bucket", ""))
@@ -840,6 +1100,7 @@ class BucketSettingsDialog(QDialog):
             self._log_status.setText(
                 "" if logging else "Access logging is off.")
 
+    def _apply_replication(self, payload):
         if payload.get("replication_error"):
             self._replication.setText(
                 f"Could not read them: {payload['replication_error']}")
@@ -871,6 +1132,9 @@ class BucketSettingsDialog(QDialog):
         except Exception as exc:
             QMessageBox.critical(self, "Block Public Access", str(exc))
             return False
+        # Nothing is re-read after this save; keep the copy the other tabs'
+        # reloads draw from in step with what was written.
+        self._payload["public_access"] = dict(flags)
         self._pab_status.setText("Saved.")
         return True
 
@@ -890,6 +1154,7 @@ class BucketSettingsDialog(QDialog):
             return False
         for box in self._pab.values():
             box.setChecked(False)
+        self._payload["public_access"] = None
         self._pab_status.setText("Removed.")
         return True
 
@@ -916,6 +1181,10 @@ class BucketSettingsDialog(QDialog):
         except Exception as exc:
             QMessageBox.critical(self, "Access logging", str(exc))
             return False
+        self._logging_was = {
+            "target_bucket": target,
+            "target_prefix": self._log_prefix.text().strip()} if target else {}
+        self._payload["logging"] = dict(self._logging_was)
         self._log_status.setText("Saved." if target else "Access logging is off.")
         return True
 
@@ -955,10 +1224,19 @@ class BucketSettingsDialog(QDialog):
     def _lifecycle_editable(self) -> bool:
         return bool(self._writable and self._readable.get("lifecycle"))
 
+    def preview_rule(self):
+        """Count what the selected rule would act on; writes nothing."""
+        index = self._selected_rule_index()
+        if not (0 <= index < len(self._rules)):
+            self._lifecycle_status.setText("Select a rule to preview.")
+            return False
+        LifecyclePreviewDialog(self, self._model, self._rules[index]).exec()
+        return True
+
     def _add_rule(self):
         if not self._lifecycle_editable():
             return
-        dlg = LifecycleRuleDialog(self)
+        dlg = LifecycleRuleDialog(self, model=self._model)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         self._rules.append(dlg.result_rule())
@@ -992,7 +1270,8 @@ class BucketSettingsDialog(QDialog):
                 "removed here; change it in the provider's own console "
                 "instead.")
             return
-        dlg = LifecycleRuleDialog(self, self._rules[index])
+        dlg = LifecycleRuleDialog(self, self._rules[index],
+                                  model=self._model)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         self._rules[index] = dlg.result_rule()
@@ -1019,7 +1298,8 @@ class BucketSettingsDialog(QDialog):
             "Write these rules to "
             f"{self._model.bucket}?\n\n{summary}\n\n"
             "The service will apply them on its own schedule, and "
-            "expirations delete objects permanently.",
+            "expirations delete objects permanently. Preview… counts what "
+            "a rule would hit.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         if answer != QMessageBox.StandardButton.Yes:
             return
@@ -1029,8 +1309,7 @@ class BucketSettingsDialog(QDialog):
         except Exception as exc:
             QMessageBox.critical(self, "Lifecycle rules", str(exc))
             return
-        self._lifecycle_status.setText("Saved.")
-        self.reload()
+        self.reload(["lifecycle"])
 
     def _save_cors(self):
         if not (self._writable and self._readable.get("cors")):
@@ -1052,8 +1331,7 @@ class BucketSettingsDialog(QDialog):
         except Exception as exc:
             QMessageBox.critical(self, "CORS", str(exc))
             return
-        self._cors_status.setText("Saved.")
-        self.reload()
+        self.reload(["cors"])
 
     def _toggle_policy_edit(self, enabled):
         self._policy_text.setReadOnly(not enabled)
@@ -1078,5 +1356,4 @@ class BucketSettingsDialog(QDialog):
         except Exception as exc:
             QMessageBox.critical(self, "Bucket policy", str(exc))
             return
-        self._policy_status.setText("Saved.")
-        self.reload()
+        self.reload(["policy"])

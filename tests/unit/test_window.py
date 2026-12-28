@@ -703,8 +703,9 @@ class CrossProfileSyncTests(unittest.TestCase):
         source = Model("https://a", "us-east-1", "AK", "SK", "src", False, False)
         dest = _RecordingDest(bucket="dst")
         dest.deleted = []
-        dest.delete = lambda key, log_fn=None, cancel_event=None: \
-            dest.deleted.append(key)
+        # The extras go out as one exact-key batch, never a prefix walk.
+        dest.delete_exact = lambda keys, log_fn=None, cancel_event=None: \
+            dest.deleted.extend(keys)
         copied = []
         worker = main_window.Worker(
             source,
@@ -1198,7 +1199,7 @@ class UploadOverwriteTests(unittest.TestCase):
         started = []
         with patch.object(main_window, "QFileDialog") as fd, \
              patch.object(main_window, "_build_upload_job_for_path",
-                          lambda path, dest: [("a.txt", "/tmp/a.txt"),
+                          lambda path, dest, **_kw: [("a.txt", "/tmp/a.txt"),
                                               ("b.txt", "/tmp/b.txt")]), \
              patch.object(main_window.MainWindow, "_destination_conflicts",
                           lambda _s, keys, bucket=None: {"a.txt"}), \
@@ -1222,7 +1223,7 @@ class UploadOverwriteTests(unittest.TestCase):
                 urls=lambda: [QUrl.fromLocalFile("/tmp/a.txt")]),
         )
         with patch.object(main_window, "_build_upload_job_for_path",
-                          lambda path, dest: [("a.txt", "/tmp/a.txt")]), \
+                          lambda path, dest, **_kw: [("a.txt", "/tmp/a.txt")]), \
              patch.object(main_window.MainWindow, "_destination_conflicts",
                           lambda _s, keys, bucket=None: {"a.txt"}), \
              self.answering(OverwriteDialog.SKIP), \
@@ -1995,6 +1996,21 @@ class CopyKeepsTheStorageClassTests(unittest.TestCase):
         self.assertEqual(started[0][1],
                          [("pre/cold.tif", "pre/new.tif", False, None,
                            "STANDARD_IA")])
+
+    def test_a_row_of_the_flat_view_keeps_its_folder(self):
+        self._select("cold.tif")
+        self.win.model.itemFromIndex(self.win.proxy.mapToSource(
+            self.win.ix_by_name("cold.tif"))).setText("sub/cold.tif")
+        started, queued = self._queued()
+        with queued, \
+             patch.object(main_window.MainWindow, "_destination_conflicts",
+                          lambda _s, keys, bucket=None: set()), \
+             patch.object(main_window.QInputDialog, "getText",
+                          return_value=("new.tif", True)) as asked:
+            self.win.rename_selected()
+        self.assertEqual(asked.call_args[1]["text"], "cold.tif")
+        self.assertEqual(started[0][1][0][:2],
+                         ("pre/sub/cold.tif", "pre/sub/new.tif"))
 
     def test_a_bulk_rename_carries_it(self):
         self._select("cold.tif")
@@ -4304,6 +4320,9 @@ class _QueueHarness(main_window.TransferQueueMixin):
     def statusBar(self):
         return Mock()
 
+    def watch_credentials(self, _model):
+        pass
+
     def _credentials_ok_for_transfer(self):
         return True
 
@@ -4406,6 +4425,8 @@ class OverwriteRouteTests(unittest.TestCase):
                                              current_folder="p/"),
             _collect_selected_targets=lambda: [("file", "p/file", False)],
             _selected_storage_classes=lambda: {},
+            _selected_sizes=lambda: {},
+            _take_folder_listings=lambda job: {},
             statusBar=lambda: Mock(), log=Mock(),
             _destination_conflicts=Mock(return_value={"p/file"}),
             _resolve_overwrites=Mock(return_value=None),

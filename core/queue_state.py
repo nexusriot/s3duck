@@ -22,7 +22,10 @@ from core.locations import CROSS_PROFILE_METHODS
 # including what to delete. Replayed after a restart (days later, maybe), its
 # delete rows would remove what has changed since; history refuses to re-run
 # one for the same reason. Run Sync again for a fresh comparison instead.
-NOT_PERSISTED_METHODS = ("sync", "sync_to_profile")
+#
+# A version purge is one too: "null" names whatever was last written to a
+# bucket without versioning, so days later it may name a newer object.
+NOT_PERSISTED_METHODS = ("sync", "sync_to_profile", "purge_versions")
 
 # Statuses worth keeping. "running" is stored as queued -- whatever was
 # running when the window went away has stopped -- and "pausing" as paused.
@@ -39,7 +42,9 @@ PENDING_JOB_LIMIT = 10000
 # the whole job is.
 ITEM_RESUMABLE_METHODS = ("upload", "download", "sync", "delete", "copy",
                           "set_tags", "set_storage_class", "set_content_type",
-                          "restore", "restore_versions")
+                          "restore", "restore_versions", "set_metadata",
+                          "set_acl", "set_legal_hold", "set_retention",
+                          "purge_versions", "download_versions")
 
 
 def sse_c_md5(key) -> str:

@@ -299,7 +299,10 @@ class _FakeAws:
 
         def _make_client(**kw):
             client = make(**kw)
-            client.meta.events.register("before-send.s3", self._send)
+            # By id: the model hands the same client back for the same
+            # binding, and a second registration would answer twice.
+            client.meta.events.register(
+                "before-send.s3", self._send, unique_id="fake-aws")
             return client
 
         model._make_client = _make_client
@@ -435,7 +438,7 @@ class OffRegionBucketTests(unittest.TestCase):
         self.assertEqual(self.aws.requests, [(
             "GET",
             "https://eu-bucket.s3.eu-west-1.amazonaws.com/?list-type=2"
-            "&prefix=&delimiter=%2F&encoding-type=url",
+            "&prefix=&delimiter=%2F&max-keys=1&encoding-type=url",
             "eu-west-1")])
 
     def test_a_cached_entry_with_the_profiles_region_heals(self):

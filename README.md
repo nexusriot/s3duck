@@ -8,11 +8,14 @@ MinIO, Ceph, and others). Linux, macOS and Windows.
 ## Features
 
 - **Profiles** — several accounts with encrypted credentials, read-only
-  profiles, temporary (STS/SSO) keys with expiry and refresh, import from
+  profiles, temporary (STS/SSO) keys that renew themselves, assumed roles
+  with MFA, import from
   `~/.aws/credentials`, export/import between machines
 - **Browse** — buckets and prefixes as folders, location tabs, dual pane
   (`F3`) against a local folder or another profile, thumbnails, bookmarks,
   quick filter, recursive search, saved searches
+- **On AWS** — access points and S3 Express directory buckets, CloudFront
+  invalidation of changed files
 - **Transfer** — upload, download, copy, move and rename, with drag-and-drop,
   resumable multipart transfers, parallel jobs, pause/resume, bandwidth
   limit, overwrite protection and checksum verification
@@ -23,13 +26,16 @@ MinIO, Ceph, and others). Linux, macOS and Windows.
 - **Objects** — preview (images, text, PDF, audio/video), edit in place or in
   an external app, metadata, tags, storage class, Glacier restore, versions,
   point-in-time restore, Object Lock, ACLs, SSE-C, presigned links and
-  upload forms
+  upload forms, bulk edits of metadata, ACL, legal hold and retention, a
+  browser for old versions and deleted objects
+- **Encrypted vault** — a prefix encrypted on your machine, names included, in
+  rclone's `crypt` format
 - **Buckets** — lifecycle, CORS, policy, encryption, website, Block Public
   Access, logging, usage reports with cost estimate, size explorer,
-  duplicate finder, inventory reports, S3 Batch Operations, incomplete
+  duplicate finder, lifecycle rule preview, access logs, inventory reports, S3 Batch Operations, incomplete
   upload cleanup
-- **Command line** — `s3duck-cli` for `ls`, `cp` and `sync` with the same
-  profiles, for cron
+- **Command line** — `s3duck-cli` for `ls`, `cp`, `mv`, `rm`, `sync`, `du`
+  and `presign` with the same profiles and transfer settings, for cron
 
 Every feature in detail: [docs/DESIGN.md](docs/DESIGN.md). Planned work:
 [ROADMAP.md](ROADMAP.md).
@@ -55,7 +61,8 @@ make run
 ```
 
 Optional: `keyring` (credential key in the OS secret store), `awscrt`
-(CRC32C/CRC64NVME checksums), QtMultimedia (audio/video preview).
+(CRC32C/CRC64NVME checksums), `PyNaCl` (encrypted vaults), QtMultimedia
+(audio/video preview).
 
 ## Configuration
 

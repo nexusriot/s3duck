@@ -2,18 +2,29 @@
 """
 
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
+from core.errors import TransferCancelled
 from core.naming import categorize_key
 from model import Model as DataModel
 
 
 class UsageWorker(QObject):
     finished = pyqtSignal(str, str, object)  # bucket, prefix, result_or_exc
+    # Objects and bytes counted so far. The byte count is an object because
+    # a bucket passes what a 32-bit signal argument holds almost at once.
+    progress = pyqtSignal(int, object)
 
-    def __init__(self, data_model, bucket_name: str, prefix: str):
+    def __init__(self, data_model, bucket_name: str, prefix: str,
+                 cancel_event=None, stamp=None, report=None):
         super().__init__()
         self.data_model = data_model
         self.bucket_name = bucket_name
         self.prefix = prefix or ""
+        self.cancel_event = cancel_event
+        # Passed through to the shared scan: what the window counts as
+        # "nothing has changed since".
+        self.stamp = stamp
+        # An inventory report to total instead of the bucket itself.
+        self.report = report
 
     @pyqtSlot()
     def run(self):
@@ -28,8 +39,19 @@ class UsageWorker(QObject):
             pref = self.prefix or ""
             pref_len = len(pref)
 
-            for k, s, storage in self.data_model.get_keys_for_bucket(
-                    self.bucket_name, pref):
+            # The scan the size explorer and the duplicate finder use too:
+            # whichever of the three runs first pays for the listing.
+            if self.report is not None:
+                rows = self.data_model.bound_to_bucket(
+                    self.bucket_name).inventory_scan(
+                        self.report, pref, cancel_event=self.cancel_event,
+                        progress_cb=self.progress.emit)
+            else:
+                rows = self.data_model.shared_prefix_scan(
+                    pref, consumer="usage", bucket_name=self.bucket_name,
+                    stamp=self.stamp, cancel_event=self.cancel_event,
+                    progress_cb=self.progress.emit)
+            for k, s, storage, _etag, _modified in rows:
                 if not k or str(k).endswith("/"):
                     continue
                 key = str(k)
@@ -66,3 +88,49 @@ class UsageWorker(QObject):
             })
         except Exception as exc:
             self.finished.emit(self.bucket_name, self.prefix, exc)
+
+
+class UsageSourcesWorker(QObject):
+    """
+    Looks for an answer that needs no listing: CloudWatch, then a report.
+
+    The metrics are announced on their own, before the report is looked for:
+    they are the fast half, and the report's lookup reads the bucket the
+    reports are delivered to.
+    """
+
+    metrics = pyqtSignal(object)             # figures, {} or an exception
+    finished = pyqtSignal(object, object)    # report or None, reason
+
+    def __init__(self, data_model, bucket_name, prefix, cancel_event=None):
+        super().__init__()
+        self.data_model = data_model
+        self.bucket_name = bucket_name
+        self.prefix = prefix or ""
+        self.cancel_event = cancel_event
+
+    @pyqtSlot()
+    def run(self):
+        try:
+            # CloudWatch only knows whole buckets, which is no answer to a
+            # question about one folder.
+            figures = ({} if self.prefix else
+                       self.data_model.bucket_metrics(self.bucket_name))
+            if figures:
+                figures["cost"] = DataModel.estimate_storage_cost(
+                    figures["by_class"])
+                figures["colder"] = DataModel.colder_class_options(
+                    figures["by_class"])
+        except Exception as exc:
+            figures = exc
+        self.metrics.emit(figures)
+        try:
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                self.finished.emit(None, TransferCancelled("cancelled"))
+                return
+            report, reason = self.data_model.bound_to_bucket(
+                self.bucket_name).latest_inventory_report(
+                    self.prefix, cancel_event=self.cancel_event)
+            self.finished.emit(report, reason)
+        except Exception as exc:
+            self.finished.emit(None, exc)

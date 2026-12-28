@@ -381,6 +381,9 @@ class LauncherHandsTheLocationToTheWindowTests(unittest.TestCase):
             def check_tls_settings(self):
                 return ""
 
+            def use_profile_credentials(self, _profile, _mint=None):
+                return None
+
             def list_buckets(self):
                 return []
 

@@ -33,6 +33,10 @@ class PointInTimeDialog(DialogDismissMixin, QDialog):
         self._prefix = prefix or ""
         self._actions = []
         self._planned_for = None
+        # The version history as last read. Planning from it is a pure
+        # function of the chosen moment, so moving the date only needs the
+        # listing once; Refresh is how to pick up what changed since.
+        self._history = None
         self._thread = None
         self._worker = None
         self._cancel = None
@@ -46,6 +50,11 @@ class PointInTimeDialog(DialogDismissMixin, QDialog):
         self.moment.dateTimeChanged.connect(lambda _d: self.invalidate())
         self.preview_btn = QPushButton("Preview")
         self.preview_btn.clicked.connect(lambda: self.preview())
+        self.refresh_btn = QPushButton("Refresh")
+        self.refresh_btn.setToolTip(
+            "Read the version history again. Preview reuses the history "
+            "already read, so use this after the bucket has changed.")
+        self.refresh_btn.clicked.connect(lambda: self.refresh())
         self.run_btn = QPushButton("Restore")
         self.run_btn.setEnabled(False)
         self.run_btn.clicked.connect(lambda: self.run())
@@ -89,6 +98,7 @@ class PointInTimeDialog(DialogDismissMixin, QDialog):
         top.addWidget(QLabel("Restore to"))
         top.addWidget(self.moment)
         top.addWidget(self.preview_btn)
+        top.addWidget(self.refresh_btn)
         top.addStretch(1)
         bottom = QHBoxLayout()
         bottom.addStretch(1)
@@ -114,23 +124,41 @@ class PointInTimeDialog(DialogDismissMixin, QDialog):
         self.info.setText("The moment changed — preview again.")
 
     def preview(self):
+        """Plan for the chosen moment, reading the history only if it has
+        not been read yet."""
         if self._thread is not None:
             return False
+        if self._history is None:
+            return self._read_history()
+        moment = self.chosen_moment()
+        self._show_plan(plan_point_in_time(self._history, moment), moment)
+        return True
+
+    def refresh(self):
+        """Read the history again and plan from the fresh copy."""
+        if self._thread is not None:
+            return False
+        return self._read_history()
+
+    def _read_history(self):
         moment = self.chosen_moment()
         clone = self._model.clone_for_worker()
         prefix = self._prefix
         cancel = threading.Event()
         self._cancel = cancel
 
-        def _plan(_w):
-            return plan_point_in_time(
-                clone.list_prefix_versions(prefix, cancel_event=cancel), moment)
+        def _read(_w):
+            # The plan for the moment asked for is made here too, off the
+            # GUI thread; the history comes back with it for later moments.
+            history = clone.list_prefix_versions(prefix, cancel_event=cancel)
+            return history, plan_point_in_time(history, moment)
 
         self.info.setText("Reading the version history…")
         self.preview_btn.setEnabled(False)
+        self.refresh_btn.setEnabled(False)
         self._pending_moment = moment
         self._thread = QThread(self)
-        self._worker = FuncWorker(_plan)
+        self._worker = FuncWorker(_read)
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.done.connect(self.on_planned)
@@ -145,14 +173,25 @@ class PointInTimeDialog(DialogDismissMixin, QDialog):
         self._cancel = None
         join_qthread(th)
         self.preview_btn.setEnabled(True)
+        self.refresh_btn.setEnabled(True)
         if exc is not None:
+            # A failed re-read leaves no history behind: a plan made from
+            # the old copy after "could not read" would look current.
+            self._history = None
+            self.invalidate()
             self.info.setText(f"Could not read the history: {exc}")
             return
+        history, actions = result
+        self._history = list(history or [])
         if self._pending_moment != self.chosen_moment():
+            # The history is still good; only the plan is for another moment.
             self.invalidate()
             return
-        self._actions = list(result or [])
-        self._planned_for = self._pending_moment
+        self._show_plan(actions, self._pending_moment)
+
+    def _show_plan(self, actions, moment):
+        self._actions = list(actions or [])
+        self._planned_for = moment
         self.table.setRowCount(0)
         for action in self._actions:
             if action["action"] not in (RESTORE, DELETE):

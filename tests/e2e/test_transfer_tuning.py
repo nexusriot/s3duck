@@ -35,11 +35,19 @@ class WorkerModelCloneTests(ServerCase):
         self.assertEqual(
             [k for k, _s in clone.get_keys("clone/")], ["clone/a.txt"])
 
-    def test_a_clone_does_not_share_the_client(self):
-        """The whole point: its own boto3 session and its own client."""
+    def test_a_clone_shares_the_client_and_not_the_binding_state(self):
+        """A botocore client is thread-safe and never mutated once built, so
+        a clone starts on its parent's warm connection pool. What a clone
+        must own is the model's mutable state: re-pointing it leaves the
+        parent where it was."""
         clone = self.model.clone_for_worker()
-        self.assertIsNot(clone.client, self.model.client)
-        self.assertIsNot(clone.session, self.model.session)
+        self.assertIs(clone.client, self.model.client)
+        self.assertIs(clone.session, self.model.session)
+        parent_client = self.model.client
+        clone.region_name = "eu-west-1"
+        clone._client = clone._make_client()
+        self.assertIsNot(clone.client, parent_client)
+        self.assertIs(self.model.client, parent_client)
 
     def test_a_clone_shares_the_binding_cache(self):
         """A binding a worker discovers is worth keeping for the whole app."""

@@ -19,18 +19,28 @@ from s3.common import (  # noqa: F401  (re-exported: model is the front door)
     safe_local_path,
 )
 from s3.access import AccessMixin
+from s3.access_logs import AccessLogsMixin
 from s3.batch import BatchOpsMixin
-from s3.binding import BindingMixin
+from s3.binding import BindingMixin, shared_session
 from s3.bucket_admin import BucketAdminMixin
+from s3.cdn import CdnMixin
+from s3.bulk import BulkEditMixin
 from s3.copy import CopyMixin
+from s3.credentials import RenewalMixin
 from s3.delete import DeleteMixin
 from s3.download import DownloadMixin
+from s3.insights import InsightsMixin
 from s3.listing import ListingMixin
+from s3.locations import LocationMixin
 from s3.object_admin import ObjectAdminMixin
 from s3.reports import ReportsMixin
+from s3.storage_rules import StorageRulesMixin
 from s3.upload import UploadMixin
+from s3.vault import VaultMixin
 from core.entries import FSObjectType, Item  # noqa: F401  (re-exported)
+from core.bucket_names import bucket_name
 from core import endpoints as _endpoints
+from core.request_meter import RequestMeter
 from core import integrity as _integrity
 from core import objects as _objects
 from core import parts as _parts
@@ -40,6 +50,9 @@ from core import upload_rules as _upload_rules
 
 class Model(
     BindingMixin,
+    RenewalMixin,
+    CdnMixin,
+    LocationMixin,
     ListingMixin,
     UploadMixin,
     DownloadMixin,
@@ -50,6 +63,11 @@ class Model(
     AccessMixin,
     ReportsMixin,
     BatchOpsMixin,
+    InsightsMixin,
+    StorageRulesMixin,
+    AccessLogsMixin,
+    VaultMixin,
+    BulkEditMixin,
 ):
     # Parallel multipart threads per transfer; user-tunable at runtime via
     # set_transfer_concurrency ("Transfer settings…" in the UI).
@@ -101,6 +119,10 @@ class Model(
     # ranges of the source — still server-side, still no bytes through this
     # process, but a different call that has to be made deliberately.
     MAX_SINGLE_COPY_BYTES = 5 * 1024 * 1024 * 1024
+    # Part size of a server-side multipart copy. Large, because the parts
+    # never leave the service; not larger, because a slow backend has to
+    # finish one inside the read timeout.
+    SERVER_COPY_PART_BYTES = 128 * 1024 * 1024
 
     # What a by-hand multipart upload names when the user configured no
     # checksum of their own. It is not a preference: botocore 1.36 and newer
@@ -129,8 +151,14 @@ class Model(
         proxy_url="",
         ca_bundle="",
     ):
-        self.session = boto3.session.Session()
+        # Shared by every model in the process; see s3.binding.shared_session.
+        self.session = shared_session()
         self._client = None
+        # Clients already built, shared with every clone; see _make_client.
+        self._clients = (threading.Lock(), {})
+        # Facts about the account behind these credentials (its id), shared
+        # by reference with every clone the way binding_cache is.
+        self.account_cache = {}
         # Serialises rebind_bucket: parallel transfers can hit a region error
         # at the same moment and would otherwise race on _client/endpoint.
         self._rebind_lock = threading.RLock()
@@ -155,7 +183,7 @@ class Model(
         self.secret_key = secret_key
         # Set for temporary credentials (STS / SSO / assumed role / MFA).
         self.session_token = session_token or ""
-        self.bucket = bucket or ""  # may be empty (bucket list mode)
+        self.bucket = bucket_name(bucket)  # may be empty (bucket list mode)
         self.no_ssl_check = no_ssl_check
         self.use_path = use_path  # True -> path-style, False -> virtual-host style
         self.timeout = timeout
@@ -209,6 +237,28 @@ class Model(
         # Set by list() when a cap stopped the walk before the end.
         self.last_listing_truncated = False
 
+        # A downloaded file takes the object's LastModified as its mtime
+        # (see _stamp_mtime), and an upload records the file's own in the
+        # object's metadata the way rclone does, when that is switched on.
+        self.preserve_mtime = True
+        self.store_mtime_metadata = False
+        # An in-bucket copy restates each object's own encryption, at the
+        # price of a HEAD per object; see _head_for_in_bucket_copy.
+        self.preserve_copy_encryption = True
+        # Recursive walks split by top-level prefix: faster on a wide tree,
+        # a few more LIST requests. Off unless asked for.
+        self.parallel_walk = False
+        # Back the whole fan-out off when the service throttles; see
+        # _build_client.
+        self.adaptive_throttle = False
+        # Every request this model and its clones send, by operation; see
+        # core.request_meter. Created before the first client is built so
+        # that client is counted too.
+        self.request_meter = RequestMeter()
+        # Set on the model a queued job runs with, to count that job alone.
+        self.job_meter = None
+        # Which directories a folder upload writes a "dir/" object for.
+        self.folder_markers = "all"
         # Compare the downloaded bytes against the object's ETag afterwards.
         self.verify_downloads = False
         self.checksum_algorithm = ""
@@ -252,8 +302,12 @@ class Model(
         except (TypeError, ValueError):
             n = self.DEFAULT_TRANSFER_CONCURRENCY
         n = max(1, min(n, self.MAX_TRANSFER_CONCURRENCY))
+        changed = getattr(self, "transfer_concurrency", n) != n
         self.transfer_concurrency = n
         self._rebuild_transfer_configs()
+        if changed:
+            # The connection pool is sized to the fan-out.
+            self._drop_client_for_new_settings()
         return n
 
 
@@ -266,7 +320,11 @@ class Model(
             n = int(n)
         except (TypeError, ValueError):
             n = self.DEFAULT_PARALLEL_FILES
-        self.parallel_files = max(1, min(n, self.MAX_PARALLEL_FILES))
+        n = max(1, min(n, self.MAX_PARALLEL_FILES))
+        changed = getattr(self, "parallel_files", n) != n
+        self.parallel_files = n
+        if changed:
+            self._drop_client_for_new_settings()
         return self.parallel_files
 
     def set_rate_limit(self, bytes_per_sec):
@@ -513,7 +571,11 @@ class Model(
 
     build_search_matcher = staticmethod(_search.build_search_matcher)
     # Tag / Content-Type lookups one recursive search may spend.
+    # Connections a parallel prefix walk reads on (see parallel_walk).
+    PARALLEL_WALK_WORKERS = 6
     MAX_SEARCH_PROBES = 2000
+    # How many of those probes are in flight at once.
+    SEARCH_PROBE_WORKERS = 12
 
 
 

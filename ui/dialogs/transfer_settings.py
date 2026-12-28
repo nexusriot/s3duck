@@ -3,7 +3,12 @@
 
 from PyQt6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QLabel,
-    QLineEdit, QPlainTextEdit, QSpinBox, QVBoxLayout,
+    QLineEdit, QMessageBox, QPlainTextEdit, QSpinBox, QVBoxLayout,
+)
+from core.bandwidth_schedule import format_schedule, parse_schedule_lines
+from core.transfer_jobs import FOLDER_MARKERS_ALL, FOLDER_MARKERS_EMPTY
+from core.transfer_settings import (
+    FOLDER_MARKERS_KEY, PRESERVE_COPY_ENCRYPTION,
 )
 from model import CHECKSUM_ALGORITHMS, Model as DataModel
 from ui.constants import (
@@ -24,7 +29,8 @@ class TransferSettingsDialog(QDialog):
                  listing_limit=DEFAULT_LISTING_LIMIT, auto_retry=True,
                  upload_rules=None, log_to_file=True,
                  parallel_jobs=DEFAULT_PARALLEL_JOBS,
-                 max_parallel_jobs=MAX_PARALLEL_JOBS):
+                 max_parallel_jobs=MAX_PARALLEL_JOBS,
+                 rate_schedule=None, switches=None):
         super().__init__(parent)
         self.setWindowTitle("Transfer settings")
         self.setMinimumWidth(460)
@@ -67,6 +73,19 @@ class TransferSettingsDialog(QDialog):
         self._rate_limit.setSuffix(" KB/s")
         self._rate_limit.setSpecialValueText("unlimited")
         self._rate_limit.setValue(int(rate_limit_kbps or 0))
+
+        # Windows of the day with their own limit; the one above applies
+        # outside them. Text, like the other rule lists in this dialog.
+        self._rate_schedule = QPlainTextEdit(format_schedule(rate_schedule))
+        self._rate_schedule.setPlaceholderText(
+            "one per line:  from-to = KB/s  (0 = unlimited)\n"
+            "09:00-18:00 = 500\n"
+            "22:00-06:00 = 0")
+        self._rate_schedule.setMaximumHeight(72)
+        self._rate_schedule.setToolTip(
+            "Each line limits all transfers during that part of the day; "
+            "the first line that covers the current time wins. Outside "
+            "every line the bandwidth limit above applies.")
 
         self._verify = QCheckBox(
             "Verify downloads against the object's stored digest "
@@ -130,11 +149,48 @@ class TransferSettingsDialog(QDialog):
         self._detect_type.toggled.connect(self._type_overrides.setEnabled)
         self._type_overrides.setEnabled(self._detect_type.isChecked())
 
+        switches = dict(switches or {})
+        self._store_mtime = QCheckBox(
+            "Store each file's modification time in the object's metadata "
+            "(as rclone does)")
+        self._store_mtime.setChecked(
+            bool(switches.get("store_mtime_metadata", False)))
+        self._adaptive = QCheckBox(
+            "Slow down when the service answers \"SlowDown\" (503)")
+        self._adaptive.setToolTip(
+            "Paces every request once the service starts throttling and "
+            "speeds up again as it stops.")
+        self._adaptive.setChecked(
+            bool(switches.get("adaptive_throttle", False)))
+        self._parallel_walk = QCheckBox(
+            "Walk the subfolders of a large tree side by side "
+            "(faster, a few more LIST requests)")
+        self._parallel_walk.setChecked(
+            bool(switches.get("parallel_walk", False)))
+        self._markers = QCheckBox(
+            "Folder upload: write a folder object only for empty folders")
+        self._markers.setToolTip(
+            "A folder that holds files shows up without one. Off, every "
+            "folder gets a zero-byte object, which some tools rely on.")
+        self._markers.setChecked(
+            switches.get(FOLDER_MARKERS_KEY) == FOLDER_MARKERS_EMPTY)
+        self._copy_encryption = QCheckBox(
+            "Copy and move: keep each object's own encryption key "
+            "(this profile only)")
+        self._copy_encryption.setToolTip(
+            "Costs one HEAD per object. Off, an object encrypted under its "
+            "own KMS key is re-encrypted with the bucket's default when it "
+            "is copied, moved or renamed.")
+        self._copy_encryption.setChecked(
+            bool(switches.get(PRESERVE_COPY_ENCRYPTION, True)))
+
         form = QFormLayout()
         form.addRow(QLabel("Jobs run at once"), self._parallel_jobs)
         form.addRow(QLabel("Files transferred at once"), self._parallel_files)
         form.addRow(QLabel("Connections per file (multipart)"), self._concurrency)
         form.addRow(QLabel("Bandwidth limit (all transfers)"), self._rate_limit)
+        form.addRow(QLabel("Bandwidth limit by time of day"),
+                    self._rate_schedule)
         form.addRow(QLabel("Multipart part size"), self._chunk)
         form.addRow(QLabel("Use multipart above"), self._threshold)
         form.addRow(QLabel("Upload storage class"), self._storage)
@@ -149,6 +205,11 @@ class TransferSettingsDialog(QDialog):
         form.addRow(self._auto_retry)
         form.addRow(self._log_to_file)
         form.addRow(self._verify)
+        form.addRow(self._store_mtime)
+        form.addRow(self._markers)
+        form.addRow(self._copy_encryption)
+        form.addRow(self._parallel_walk)
+        form.addRow(self._adaptive)
         form.addRow(self._notify)
 
         note = QLabel(
@@ -180,6 +241,34 @@ class TransferSettingsDialog(QDialog):
 
     def _sync_kms(self):
         self._kms.setEnabled(self.sse() == "aws:kms")
+
+    def accept(self):
+        # A line that does not parse is not dropped quietly: the user would
+        # go on believing that window of the day is throttled.
+        _rules, rejected = parse_schedule_lines(
+            self._rate_schedule.toPlainText())
+        if rejected:
+            QMessageBox.warning(
+                self, "Transfer settings",
+                "These bandwidth schedule lines are not understood:\n\n"
+                + "\n".join(rejected[:10])
+                + "\n\nWrite each as  HH:MM-HH:MM = KB/s , "
+                "for example  09:00-18:00 = 500 .")
+            self._rate_schedule.setFocus()
+            return
+        super().accept()
+
+    def switches(self) -> dict:
+        """The values core.transfer_settings.apply_switches takes."""
+        return {
+            "store_mtime_metadata": self._store_mtime.isChecked(),
+            "adaptive_throttle": self._adaptive.isChecked(),
+            "parallel_walk": self._parallel_walk.isChecked(),
+            FOLDER_MARKERS_KEY: (
+                FOLDER_MARKERS_EMPTY if self._markers.isChecked()
+                else FOLDER_MARKERS_ALL),
+            PRESERVE_COPY_ENCRYPTION: self._copy_encryption.isChecked(),
+        }
 
     def concurrency(self) -> int:
         return self._concurrency.value()
@@ -219,6 +308,10 @@ class TransferSettingsDialog(QDialog):
 
     def rate_limit_kbps(self) -> int:
         return self._rate_limit.value()
+
+    def rate_schedule(self) -> list:
+        """``(start_minute, end_minute, kbps)`` rules; see core.bandwidth_schedule."""
+        return parse_schedule_lines(self._rate_schedule.toPlainText())[0]
 
     def listing_limit(self) -> int:
         return self._listing_limit.value()

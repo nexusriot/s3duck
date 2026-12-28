@@ -325,9 +325,46 @@ class CodeStyleTests(unittest.TestCase):
         for path in self._python_files():
             with open(path) as handle:
                 tree = ast.parse(handle.read())
-            offenders += [f"{self._rel(path)}:{line}"
-                          for line in self._late_imports(tree)]
+            rel = self._rel(path)
+            permitted = {
+                node.lineno for node in ast.walk(tree)
+                if isinstance(node, (ast.Import, ast.ImportFrom))
+                and self._imported_modules(node)
+                <= self.STARTUP_DEFERRED.get(rel, frozenset())}
+            offenders += [f"{rel}:{line}"
+                          for line in self._late_imports(tree)
+                          if line not in permitted]
         self.assertEqual(offenders, [], "imports must be at module top")
+
+    # The one sanctioned exception, by file and module: the launcher paints
+    # before the SDK is imported, which cannot be done with a top-level
+    # import. Each entry is a module the launcher's import must NOT
+    # pull in; LauncherImportTests in test_plan_misc_ui
+    # checks that it really does not, so an entry here is never just a
+    # late import that was convenient.
+    STARTUP_DEFERRED = {
+        "s3duck.py": frozenset({"urllib3", "model", "main_window"}),
+        "utils.py": frozenset({"botocore.compat"}),
+    }
+
+    @staticmethod
+    def _imported_modules(node) -> set:
+        if isinstance(node, ast.ImportFrom):
+            return {node.module or ""}
+        return {alias.name for alias in node.names}
+
+    def test_the_startup_exception_stays_narrow(self):
+        """Guard the guard: the exemption names modules, so any other late
+        import in the same two files is still an offence."""
+        tree = ast.parse("def go():\n    import json\n    import urllib3\n")
+        allowed = self.STARTUP_DEFERRED["s3duck.py"]
+        late = [node for node in ast.walk(tree)
+                if isinstance(node, ast.Import)]
+        self.assertEqual(
+            [self._imported_modules(n) <= allowed for n in late],
+            [False, True])
+        self.assertEqual(sorted(self.STARTUP_DEFERRED),
+                         ["s3duck.py", "utils.py"])
 
     def test_the_late_import_check_sees_every_shape(self):
         """Guard the guard: a check that matches nothing passes no matter what
@@ -438,7 +475,8 @@ class DebianPackagingTests(unittest.TestCase):
     }
     # Imported behind a guard, so the app runs without them: these belong in
     # Recommends, and requiring them in Depends would be wrong.
-    OPTIONAL = {"keyring": "python3-keyring", "awscrt": "python3-awscrt"}
+    OPTIONAL = {"keyring": "python3-keyring", "awscrt": "python3-awscrt",
+                "nacl": "python3-nacl"}
     # Needed at runtime without being imported: Qt loads these as plugins.
     RUNTIME_ONLY = {"python3-pyqt6.qtsvg"}
 

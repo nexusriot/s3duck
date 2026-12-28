@@ -76,14 +76,50 @@ forms and SSE-C landed in 0.27.0. What is left:
 - **Upload rules by tag or size** — the rule table matches the destination
   key. Matching on the local file's size or its existing tags would need a
   second matcher and a clear precedence story.
-- **CLI parity** — `s3duck-cli` transfers one file at a time, prints no
-  progress bar and has no `rm`/`mv`; the window's parallel transfer settings
-  and the trash convention would be natural next steps.
+- **CLI parity** — `s3duck-cli` prints no progress bar, `rm` deletes
+  outright rather than moving to the window's `.trash/`, and a copy between
+  two profiles still has to go through the app. With `--endpoint` instead of
+  a saved profile there are no Transfer settings to apply, so the defaults
+  are used.
 - **Inventory in ORC or Parquet** — only CSV reports are read; the other two
   formats need libraries this app does not ship.
 - **Localization** — externalize user-facing strings.
 
+## Follow-ups from the improvement round
+
+The efficiency, speed and feature round is implemented;
+this is what it left open.
+
+- **Check against real AWS** what no local server can answer. Tested only
+  against stubs so far: CloudWatch totals, Intelligent-Tiering archive tiers
+  and Object Ownership; offering and creating an S3 Batch Operations job; S3's
+  own delivery of access logs (reading them is tested on a server); a bulk ACL
+  edit that succeeds (MinIO refuses ACL writes) and a metadata edit of an
+  object over 5 GiB; MFA codes, CloudFront invalidation, access points and
+  S3 Express directory buckets.
+- **Run the Windows build with PyNaCl** — the lock file is refreshed, the
+  build has not been run.
+- **Check two assumptions**: how Ceph treats `VersionId="null"` on an
+  unversioned bucket when one is emptied, and whether S3 counts old delete
+  markers among the newest versions a lifecycle rule keeps (the rule preview
+  assumes so and says it).
+- **Purge a folder from its row** in Versions and deleted objects; today its
+  versions have to be selected with subfolders shown.
+- **Vault jobs in the transfer queue** — they run in the vault's own window,
+  and an interrupted upload starts over.
+- **Grey out what a location cannot do** — on an access point or a directory
+  bucket the menus offer everything and the refusal explains itself.
+- **Access points of directory buckets, Multi-Region Access Points and
+  Outposts** are refused.
+
 ## Known limitations (accepted for now)
+
+- An access point does not say which bucket it is in front of, so a move or
+  sync between one and any bucket is refused when the keys overlap, also when
+  the two buckets are in fact different.
+- The vault format has no end marker: an object stored already cut exactly
+  between two blocks looks complete. rclone has the same limit.
+- CloudWatch totals are daily and cover a whole bucket, not a prefix.
 
 - Multipart server-side copies require a readable source HEAD and an ETag or
   version ID. A version ID pins the original revision across overwrites; an

@@ -22,13 +22,17 @@ def bulk_rename_plan(items, *, mode=BULK_RENAME_FIND, find="", replace="",
 
     Template placeholders: {name} (stem, or whole name for a folder), {ext}
     (".txt" or ""), {n} (counter, zero-padded to *padding*), {orig}.
+
+    A name from the flat view carries its folder ("sub/a.txt"). Only the part
+    after it is renamed; the item stays in the folder it is in.
     """
     plan = []
     kinds = []      # is_folder, parallel to plan
     problems = []
     counter = int(start)
 
-    for name, is_folder in items:
+    for full_name, is_folder in items:
+        folder, slash, name = full_name.rpartition("/")
         if is_folder:
             stem, ext = name, ""
         else:
@@ -80,12 +84,12 @@ def bulk_rename_plan(items, *, mode=BULK_RENAME_FIND, find="", replace="",
         if new == name:
             continue
         if not new.strip():
-            problems.append(f"{name}: new name would be empty")
+            problems.append(f"{full_name}: new name would be empty")
             continue
         if "/" in new:
-            problems.append(f"{name}: new name cannot contain '/'")
+            problems.append(f"{full_name}: new name cannot contain '/'")
             continue
-        plan.append((name, new))
+        plan.append((full_name, folder + slash + new))
         kinds.append(bool(is_folder))
 
     targets = {}

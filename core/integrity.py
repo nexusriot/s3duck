@@ -41,6 +41,9 @@ def etag_is_opaque(head) -> bool:
     head = head or {}
     if head.get("SSECustomerAlgorithm"):
         return True
+    if head.get("StorageClass") == "EXPRESS_ONEZONE":
+        # A directory bucket's ETag is an identifier of its own making.
+        return True
     mode = str(head.get("ServerSideEncryption") or "").lower()
     return mode in OPAQUE_ETAG_ENCRYPTION
 

@@ -12,16 +12,67 @@ import threading
 import time
 import zipfile
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
+from core.bulk_edit import is_archived
+from core.bucket_names import may_be_same_bucket
 from core.locations import move_overlap, same_store
 from model import (
     DownloadIncomplete, ObjectExists, TransferCancelled, run_parallel,
 )
+from s3.bulk import BulkUnsupported
 from s3.common import require_safe_local_destination
 from utils import describe_client_error, is_transient_error
 
 
 PROGRESS_EMIT_INTERVAL_SEC = 0.6   # ~1.6 updates/sec
 PROGRESS_MIN_BYTE_DELTA = 1 * 1024 * 1024  # also emit if at least 1MB progressed
+
+# Per-object edits (tags, storage class, restore, content type) are one or
+# two small requests each, so they fan out wider than whole-file transfers
+# do -- unless the user asked for one file at a time, which is honoured as
+# "one request at a time" too.
+BULK_EDIT_WORKERS = 8
+
+# Classes an object can be read from as it is. RestoreObject on one of these
+# is refused (InvalidObjectState), so a folder restore need not ask. The list
+# names what is known NOT to need a restore rather than what does: a backend
+# with archive classes of its own keeps getting the request.
+NEVER_ARCHIVED_CLASSES = frozenset({
+    "STANDARD", "STANDARD_IA", "ONEZONE_IA", "REDUCED_REDUNDANCY",
+    "GLACIER_IR", "EXPRESS_ONEZONE",
+})
+
+
+class ProgressThrottle:
+    """
+    Decides when a byte counter is worth a signal.
+
+    Time is the rule: about 1.6 updates a second. The byte rule exists so a
+    slow transfer that suddenly moves still shows it at once -- but at a
+    fixed 1 MiB it fired on every callback of a fast one, a few hundred
+    signals a second into the UI thread. The step therefore grows with the
+    measured rate, to what one interval is expected to carry.
+    """
+
+    def __init__(self, total):
+        self.total = total
+        self.at = 0.0
+        self.bytes = 0
+        self.rate = 0.0
+
+    def due(self, current, now=None) -> bool:
+        now = time.monotonic() if now is None else now
+        elapsed = now - self.at
+        step = max(PROGRESS_MIN_BYTE_DELTA,
+                   self.rate * PROGRESS_EMIT_INTERVAL_SEC)
+        if (elapsed >= PROGRESS_EMIT_INTERVAL_SEC
+                or (current - self.bytes) >= step
+                or current >= self.total):
+            if self.at and elapsed > 0:
+                self.rate = max(0.0, (current - self.bytes) / elapsed)
+            self.at = now
+            self.bytes = current
+            return True
+        return False
 
 
 def job_runner(label):
@@ -95,12 +146,51 @@ class Worker(QObject):
         # Set when the user chose to skip existing objects, so that choice
         # survives an object appearing between the check and the write.
         self.if_none_match = bool(if_none_match)
+        # {job row index: [(key, size), ...]} for folder rows whoever built
+        # the job has already listed (the download pre-flight does, to total
+        # the bytes and check the destination). Listing them again here
+        # doubled the LIST requests of every folder download.
+        self.prelisted = None
         self._cancel_event = threading.Event()
 
     @property
     def _file_workers(self) -> int:
         """How many files to move at once (1 keeps ordering deterministic)."""
         return int(getattr(self.data_model, "parallel_files", 1) or 1)
+
+    @property
+    def _edit_workers(self) -> int:
+        """How many per-object edits to run at once."""
+        files = self._file_workers
+        return files if files <= 1 else max(files, BULK_EDIT_WORKERS)
+
+    def _run_rows(self, rows, is_folder, fn):
+        """
+        ``fn`` over *rows* in job order: each run of file rows in parallel,
+        each folder row on its own.
+
+        A folder row fans out inside (one worker per object), so running
+        folders side by side would square the fan-out.
+        """
+        batch = []
+
+        def flush():
+            if batch:
+                run_parallel(list(batch), fn, self._file_workers,
+                             cancel_event=self._cancel_event)
+                del batch[:]
+
+        for row in rows:
+            if is_folder(row):
+                flush()
+                if self._cancel_event.is_set():
+                    raise TransferCancelled("cancelled")
+                fn(row)
+            else:
+                batch.append(row)
+        flush()
+        if self._cancel_event.is_set():
+            raise TransferCancelled("cancelled")
 
     def _tracked(self, fn):
         """
@@ -134,8 +224,12 @@ class Worker(QObject):
             if local_name is not None:
                 total_bytes_all += int(size or 0)
             else:
+                known = (self.prelisted or {}).get(index)
+                if known is None:
+                    known = self.data_model.get_keys(
+                        key, log_fn=self.progress.emit)
                 entries = []
-                for k, s in self.data_model.get_keys(key, log_fn=self.progress.emit):
+                for k, s in known:
                     if self._cancel_event.is_set():
                         raise TransferCancelled("cancelled")
                     entries.append((k, s))
@@ -146,21 +240,10 @@ class Worker(QObject):
 
         done_all = 0
         done_all_lock = threading.Lock()
-        throttle_state = {"t": 0.0, "b": 0}
+        throttle = ProgressThrottle(total_bytes_all)
 
         def emit_throttled(current_total, file_cur, file_total, key):
-            now = time.time()
-            should_emit = False
-            if (now - throttle_state["t"]) >= PROGRESS_EMIT_INTERVAL_SEC:
-                should_emit = True
-            elif (current_total - throttle_state["b"]) >= PROGRESS_MIN_BYTE_DELTA:
-                should_emit = True
-            elif current_total >= total_bytes_all:
-                should_emit = True
-
-            if should_emit:
-                throttle_state["t"] = now
-                throttle_state["b"] = current_total
+            if throttle.due(current_total):
                 self.batch_progress.emit(int(current_total), int(total_bytes_all))
 
         def make_cb():
@@ -234,6 +317,30 @@ class Worker(QObject):
             raise TransferCancelled("cancelled")
         for key in self.job:
             self.progress.emit("moving %s -> /dev/null" % key)
+        prelisted = self.prelisted or {}
+        if prelisted:
+            # Rows whoever built the job has already listed (emptying the
+            # trash measures it first): the exact keys go out in
+            # DeleteObjects batches, folder markers included, instead of the
+            # prefix being walked a second time to find them.
+            rest = []
+            for index, key in enumerate(self.job):
+                known = prelisted.get(index)
+                if known is None:
+                    rest.append((index, key))
+                    continue
+                self.data_model.delete_exact(
+                    [k for k, _size in known if k],
+                    log_fn=self.progress.emit,
+                    cancel_event=self._cancel_event)
+                self.item_done.emit(index)
+            if rest:
+                self.data_model.delete_keys(
+                    [key for _index, key in rest],
+                    log_fn=self.progress.emit,
+                    cancel_event=self._cancel_event,
+                    done_cb=lambda at: self.item_done.emit(rest[at][0]))
+            return
         # One DeleteObjects per thousand selected files rather than one
         # DeleteObject each; folders are still walked a batch at a time.
         # The event goes all the way down: deleting a prefix is one call per
@@ -258,21 +365,10 @@ class Worker(QObject):
 
         done_all = 0
         done_all_lock = threading.Lock()
-        throttle_state = {"t": 0.0, "b": 0}
+        throttle = ProgressThrottle(total_bytes_all)
 
         def emit_throttled(current_total, file_cur, file_total, key):
-            now = time.time()
-            should_emit = False
-            if (now - throttle_state["t"]) >= PROGRESS_EMIT_INTERVAL_SEC:
-                should_emit = True
-            elif (current_total - throttle_state["b"]) >= PROGRESS_MIN_BYTE_DELTA:
-                should_emit = True
-            elif current_total >= total_bytes_all:
-                should_emit = True
-
-            if should_emit:
-                throttle_state["t"] = now
-                throttle_state["b"] = current_total
+            if throttle.due(current_total):
                 self.batch_progress.emit(int(current_total), int(total_bytes_all))
 
         def make_cb():
@@ -353,22 +449,31 @@ class Worker(QObject):
         # job = [(operation, src_key, dst_key)] against self.dest_model
         if self.dest_model is None:
             raise Exception("no destination profile for this sync")
-        for operation, src_key, dst_key in self.job:
-            if self._cancel_event.is_set():
-                raise TransferCancelled("cancelled")
-            if operation == "copy":
-                self.progress.emit(
-                    f"copying {src_key} -> {self.dest_model.bucket}/{dst_key}")
-                self.data_model.copy_to_model(
-                    src_key, self.dest_model, dst_key,
-                    cancel_event=self._cancel_event,
-                    log_fn=self.progress.emit)
-            elif operation == "delete":
+
+        def _copy_one(row):
+            _operation, src_key, dst_key = row
+            self.progress.emit(
+                f"copying {src_key} -> {self.dest_model.bucket}/{dst_key}")
+            self.data_model.copy_to_model(
+                src_key, self.dest_model, dst_key,
+                cancel_event=self._cancel_event,
+                log_fn=self.progress.emit)
+
+        # Copies first and side by side; the extras then go out as
+        # DeleteObjects batches of a thousand rather than a request each.
+        run_parallel([row for row in self.job if row[0] == "copy"],
+                     _copy_one, self._file_workers,
+                     cancel_event=self._cancel_event)
+        if self._cancel_event.is_set():
+            raise TransferCancelled("cancelled")
+        doomed = [row[2] for row in self.job if row[0] == "delete"]
+        if doomed:
+            for dst_key in doomed:
                 self.progress.emit(
                     f"deleting {self.dest_model.bucket}/{dst_key}")
-                self.dest_model.delete(
-                    dst_key, log_fn=self.progress.emit,
-                    cancel_event=self._cancel_event)
+            self.dest_model.delete_exact(
+                doomed, log_fn=self.progress.emit,
+                cancel_event=self._cancel_event)
 
     @job_runner("copy to profile")
     def copy_to_profile(self):
@@ -412,10 +517,11 @@ class Worker(QObject):
         if self.dest_model is None:
             raise Exception("no destination profile for this copy")
         where = f"{self.dest_model.bucket}"
-        copied_sources = []
-        for src_key, dst_key, is_folder in self.job:
-            if self._cancel_event.is_set():
-                raise TransferCancelled("cancelled")
+        copied = {}
+        lock = threading.Lock()
+
+        def _one(pair):
+            index, (src_key, dst_key, is_folder) = pair
             if is_folder:
                 self.progress.emit(
                     f"copying folder {src_key} -> {where}/{dst_key}")
@@ -425,15 +531,19 @@ class Worker(QObject):
                     log_fn=self.progress.emit)
                 if require_manifest and manifest is None:
                     raise RuntimeError("Folder copy returned no source manifest; sources kept")
-                copied_sources.append((src_key, manifest))
             else:
                 self.progress.emit(f"copying {src_key} -> {where}/{dst_key}")
                 self.data_model.copy_to_model(
                     src_key, self.dest_model, dst_key,
                     cancel_event=self._cancel_event,
                     log_fn=self.progress.emit)
-                copied_sources.append((src_key, None))
-        return copied_sources
+                manifest = None
+            with lock:
+                copied[index] = (src_key, manifest)
+
+        self._run_rows(list(enumerate(tuple(row[:3]) for row in self.job)),
+                       lambda pair: pair[1][2], _one)
+        return [copied[index] for index in sorted(copied)]
 
     @staticmethod
     def _copy_row(row):
@@ -457,11 +567,9 @@ class Worker(QObject):
     def copy(self):
         # job = [(src_key, dst_key, is_folder, dst_bucket_or_None,
         #         storage_class)]
-        for index, row in enumerate(self.job):
-            (src_key, dst_key, is_folder, dst_bucket,
-             storage_class) = self._copy_row(row)
-            if self._cancel_event.is_set():
-                raise TransferCancelled("cancelled")
+        def _one(pair):
+            index, (src_key, dst_key, is_folder, dst_bucket,
+                    storage_class) = pair
             where = f" in {dst_bucket}" if dst_bucket else ""
             if is_folder:
                 self.progress.emit(
@@ -479,6 +587,13 @@ class Worker(QObject):
                     storage_class=storage_class,
                     cancel_event=self._cancel_event)
             self.item_done.emit(index)
+
+        # A thousand selected files used to be two thousand round trips back
+        # to back (a HEAD and a COPY each); only a folder row fanned out.
+        self._run_rows(
+            [(index, self._copy_row(row))
+             for index, row in enumerate(self.job)],
+            lambda pair: pair[1][2], _one)
 
     @job_runner("move")
     def move(self):
@@ -503,12 +618,12 @@ class Worker(QObject):
                 f"Nothing was moved: {what}, so copying onto it would "
                 f"destroy the original before it was moved. Move or rename "
                 f"in two steps (via temporary names) instead.")
-        copied_sources = []
-        for row in self.job:
-            (src_key, dst_key, is_folder, dst_bucket,
-             storage_class) = self._copy_row(row)
-            if self._cancel_event.is_set():
-                raise TransferCancelled("cancelled")
+        copied = {}
+        lock = threading.Lock()
+
+        def _one(pair):
+            index, (src_key, dst_key, is_folder, dst_bucket,
+                    storage_class) = pair
             where = f" in {dst_bucket}" if dst_bucket else ""
             if is_folder:
                 self.progress.emit(
@@ -520,7 +635,6 @@ class Worker(QObject):
                 )
                 if manifest is None:
                     raise RuntimeError("Folder copy returned no source manifest; sources kept")
-                copied_sources.append((src_key, manifest))
             else:
                 self.progress.emit(f"moving {src_key} -> {dst_key}{where}")
                 try:
@@ -538,8 +652,18 @@ class Worker(QObject):
                     # source still exists) from ever being finished.
                     self.progress.emit(
                         f"{src_key} is already at {dst_key}{where}; skipped")
-                    continue
-                copied_sources.append((src_key, None))
+                    return
+                manifest = None
+            with lock:
+                copied[index] = (src_key, manifest)
+
+        # File rows side by side, as uploads and downloads already run; the
+        # deletes below still wait for every one of them.
+        self._run_rows(
+            [(index, self._copy_row(row))
+             for index, row in enumerate(self.job)],
+            lambda pair: pair[1][2], _one)
+        copied_sources = [copied[index] for index in sorted(copied)]
         # Sources are removed only after every copy succeeded, so a failure
         # mid-way never leaves the data deleted-but-not-copied. Single files
         # and folder manifests alike go out as DeleteObjects batches: a move
@@ -576,13 +700,14 @@ class Worker(QObject):
         source of this same move in the same bucket; else None.
 
         A destination in another bucket is a different object even under the
-        same key, so only rows landing in the model's own bucket count.
+        same key, so only rows landing in the model's own bucket count -- or
+        in what may be that bucket under an access point's name.
         """
         here = getattr(self.data_model, "bucket", None)
         written = []
         for row in self.job:
             _src, dst_key, _is_folder, dst_bucket, _cls = self._copy_row(row)
-            if not dst_bucket or dst_bucket == here:
+            if not dst_bucket or may_be_same_bucket(dst_bucket, here):
                 written.append(dst_key)
         for row in self.job:
             for dst_key in written:
@@ -648,15 +773,10 @@ class Worker(QObject):
         ))
         done_all = 0
         done_lock = threading.Lock()
-        throttle = {"t": 0.0, "b": 0}
+        throttle = ProgressThrottle(total_bytes_all)
 
         def _emit(current):
-            now = time.time()
-            if ((now - throttle["t"]) >= PROGRESS_EMIT_INTERVAL_SEC
-                    or (current - throttle["b"]) >= PROGRESS_MIN_BYTE_DELTA
-                    or current >= total_bytes_all):
-                throttle["t"] = now
-                throttle["b"] = current
+            if throttle.due(current):
                 self.batch_progress.emit(int(current), int(total_bytes_all))
 
         def _make_cb():
@@ -754,15 +874,16 @@ class Worker(QObject):
     @job_runner("tagging")
     def set_tags(self):
         # job = [(key, is_folder, add_dict, remove_list, replace_bool)]
-        changed = 0
+        changed = [0]
         failures = []
+        lock = threading.Lock()
         for index, (key, is_folder, add, remove, replace) in enumerate(
                 self.job):
             if self._cancel_event.is_set():
                 raise TransferCancelled("cancelled")
-            for k in self._iter_object_keys(key, is_folder):
-                if self._cancel_event.is_set():
-                    raise TransferCancelled("cancelled")
+            failed_before = len(failures)
+
+            def _one(k, add=add, remove=remove, replace=replace):
                 try:
                     self.data_model.update_object_tags(
                         k, add=add, remove=remove, replace=replace)
@@ -771,13 +892,20 @@ class Worker(QObject):
                 except Exception as exc:
                     # One object over the 10-tag limit (or otherwise refused)
                     # used to abort the job with the folder half-tagged.
-                    failures.append(f"{k}: {exc}")
+                    with lock:
+                        failures.append(f"{k}: {exc}")
                     self.progress.emit(f"could not tag {k}: {exc}")
-                    continue
-                changed += 1
+                    return
+                with lock:
+                    changed[0] += 1
                 self.progress.emit(f"tagged {k}")
-            self.item_done.emit(index)
-        self.progress.emit(f"tagging done: {changed} object(s)")
+
+            run_parallel(self._iter_object_keys(key, is_folder, index), _one,
+                         self._edit_workers, cancel_event=self._cancel_event)
+            # As in set_storage_class: a row with a failure is not finished.
+            if len(failures) == failed_before:
+                self.item_done.emit(index)
+        self.progress.emit(f"tagging done: {changed[0]} object(s)")
         if failures:
             self.error.emit(
                 f"{len(failures)} object(s) could not be tagged:\n\n"
@@ -786,8 +914,8 @@ class Worker(QObject):
     @job_runner("zip download")
     def zip_download(self):
         """
-        job = [(zip_path, base_prefix, key, is_folder)] — every row carries the
-        same archive path and base prefix. Objects stream straight into the zip
+        job = [(zip_path, base_prefix, key, is_folder[, size])] — every row
+        carries the same archive path and base prefix. Objects stream straight into the zip
         so nothing is staged on disk twice.
         """
         archive = None
@@ -800,7 +928,11 @@ class Worker(QObject):
             # Expand folders and total the bytes before opening the archive.
             entries = []
             total_bytes_all = 0
-            for _zp, _bp, key, is_folder in self.job:
+            for row in self.job:
+                key, is_folder = row[2], row[3]
+                # A fifth field is the size the listing the row was built
+                # from already showed; without it the size costs a LIST.
+                known_size = row[4] if len(row) > 4 else None
                 if self._cancel_event.is_set():
                     raise TransferCancelled("cancelled")
                 if is_folder:
@@ -811,21 +943,17 @@ class Worker(QObject):
                         entries.append((k, int(size or 0)))
                         total_bytes_all += int(size or 0)
                 else:
-                    size = self.data_model.get_size(key)
+                    size = (known_size if known_size is not None
+                            else self.data_model.get_size(key))
                     entries.append((key, int(size or 0)))
                     total_bytes_all += int(size or 0)
             total_bytes_all = max(1, total_bytes_all)
 
             done = 0
-            throttle = {"t": 0.0, "b": 0}
+            throttle = ProgressThrottle(total_bytes_all)
 
             def _emit(current):
-                now = time.time()
-                if ((now - throttle["t"]) >= PROGRESS_EMIT_INTERVAL_SEC
-                        or (current - throttle["b"]) >= PROGRESS_MIN_BYTE_DELTA
-                        or current >= total_bytes_all):
-                    throttle["t"] = now
-                    throttle["b"] = current
+                if throttle.due(current):
                     self.batch_progress.emit(int(current), int(total_bytes_all))
 
             if self._cancel_event.is_set():
@@ -921,9 +1049,13 @@ class Worker(QObject):
                 "Some buckets could not be emptied:\n\n" + "\n".join(failures)
             )
 
-    def _iter_object_keys(self, key, is_folder):
+    def _iter_object_keys(self, key, is_folder, index=None):
         """Yield each concrete object key for a job target (recursing folders)."""
-        if is_folder:
+        if is_folder and (self.prelisted or {}).get(index) is not None:
+            for k, _storage_class in self._iter_objects_with_class(
+                    key, True, index):
+                yield k
+        elif is_folder:
             for k, _ in self.data_model.get_keys(key, log_fn=self.progress.emit):
                 if self._cancel_event.is_set():
                     raise TransferCancelled("cancelled")
@@ -932,25 +1064,63 @@ class Worker(QObject):
         else:
             yield key
 
+    def _iter_objects_with_class(self, key, is_folder, index=None):
+        """
+        ``(key, storage_class)`` for a job target; the class is None for a
+        single-file row, whose listing nobody made here.
+
+        The class comes with the listing a folder row needs anyway, so an
+        edit that depends on it need not ask about each object. Row *index*
+        may already have been listed, as ``(key, size, class)``, by whoever
+        counted the selection before queueing it.
+        """
+        if not is_folder:
+            yield key, None
+            return
+        known = (self.prelisted or {}).get(index)
+        if known is not None:
+            for k, _size, storage_class in known:
+                if self._cancel_event.is_set():
+                    raise TransferCancelled("cancelled")
+                if k and not k.endswith("/"):
+                    yield k, storage_class
+            return
+        with_class = getattr(self.data_model, "get_keys_with_class", None)
+        if with_class is None:
+            # A model that lists without classes: every object is asked.
+            for k in self._iter_object_keys(key, True):
+                yield k, None
+            return
+        for k, _size, storage_class in with_class(
+                key, log_fn=self.progress.emit):
+            if self._cancel_event.is_set():
+                raise TransferCancelled("cancelled")
+            if k and not k.endswith("/"):
+                yield k, storage_class
+
     @job_runner("storage-class change")
     def set_storage_class(self):
         # job = [(key, is_folder, storage_class)]
-        changed = 0
-        unchanged = 0
+        counts = {"changed": 0, "unchanged": 0}
         failures = []
+        lock = threading.Lock()
         for index, (key, is_folder, storage_class) in enumerate(self.job):
             if self._cancel_event.is_set():
                 raise TransferCancelled("cancelled")
             failed_before = len(failures)
-            for k in self._iter_object_keys(key, is_folder):
+
+            def _one(pair, storage_class=storage_class):
+                k, current = pair
+                if current == storage_class:
+                    # The listing already says so. Asking cost a HEAD and a
+                    # copy the service refuses.
+                    with lock:
+                        counts["unchanged"] += 1
+                    return
                 self.progress.emit(f"storage-class {storage_class}: {k}")
                 try:
-                    if self.data_model.change_storage_class(
-                            k, storage_class,
-                            log_fn=self.progress.emit):
-                        changed += 1
-                    else:
-                        unchanged += 1
+                    moved = self.data_model.change_storage_class(
+                        k, storage_class, log_fn=self.progress.emit)
                 except TransferCancelled:
                     raise
                 except Exception as exc:
@@ -960,16 +1130,24 @@ class Worker(QObject):
                     # A backend that rejects the class outright (MinIO
                     # answers InvalidStorageClass) would otherwise fail
                     # the whole batch on its first object.
-                    failures.append(f"{k}: {exc}")
+                    with lock:
+                        failures.append(f"{k}: {exc}")
                     self.progress.emit(
                         f"storage-class failed for {k}: {exc}")
+                    return
+                with lock:
+                    counts["changed" if moved else "unchanged"] += 1
+
+            run_parallel(self._iter_objects_with_class(key, is_folder, index),
+                         _one,
+                         self._edit_workers, cancel_event=self._cancel_event)
             # A row with a failure is not finished: a pause would otherwise
             # drop it, and the resumed job end "done" with it unchanged.
             if len(failures) == failed_before:
                 self.item_done.emit(index)
         self.progress.emit(
-            f"storage class: {changed} changed, {unchanged} already "
-            f"there, {len(failures)} failed")
+            f"storage class: {counts['changed']} changed, "
+            f"{counts['unchanged']} already there, {len(failures)} failed")
         if failures:
             self.error.emit(
                 f"{len(failures)} object(s) could not be changed:\n\n"
@@ -978,22 +1156,43 @@ class Worker(QObject):
     @job_runner("content-type fix")
     def set_content_type(self):
         # job = [(key, is_folder)]
-        fixed = 0
-        skipped = 0
+        counts = {"fixed": 0, "skipped": 0}
+        failures = []
+        lock = threading.Lock()
+
+        def _one(k):
+            try:
+                changed, content_type = self.data_model.retype_object(
+                    k, log_fn=self.progress.emit)
+            except TransferCancelled:
+                raise
+            except Exception as exc:
+                # One archived or refused object must not abandon the rest.
+                with lock:
+                    failures.append(f"{k}: {exc}")
+                self.progress.emit(f"content-type failed for {k}: {exc}")
+                return
+            with lock:
+                counts["fixed" if changed else "skipped"] += 1
+            if changed:
+                self.progress.emit(f"content-type {content_type}: {k}")
+
         for index, (key, is_folder) in enumerate(self.job):
             if self._cancel_event.is_set():
                 raise TransferCancelled("cancelled")
-            for k in self._iter_object_keys(key, is_folder):
-                changed, content_type = self.data_model.retype_object(
-                    k, log_fn=self.progress.emit)
-                if changed:
-                    fixed += 1
-                    self.progress.emit(f"content-type {content_type}: {k}")
-                else:
-                    skipped += 1
-            self.item_done.emit(index)
+            failed_before = len(failures)
+            run_parallel(self._iter_object_keys(key, is_folder), _one,
+                         self._edit_workers, cancel_event=self._cancel_event)
+            # As in set_storage_class: a row with a failure is not finished.
+            if len(failures) == failed_before:
+                self.item_done.emit(index)
         self.progress.emit(
-            f"content-type done: {fixed} updated, {skipped} unchanged")
+            f"content-type done: {counts['fixed']} updated, "
+            f"{counts['skipped']} unchanged, {len(failures)} failed")
+        if failures:
+            self.error.emit(
+                f"{len(failures)} object(s) could not be updated:\n\n"
+                + "\n".join(failures[:10]))
 
     @job_runner("point-in-time restore")
     def restore_versions(self):
@@ -1004,21 +1203,43 @@ class Worker(QObject):
         the old version back on top, a delete writes a marker -- so the run
         can be rolled back by the same means.
         """
-        restored = 0
         doomed = []
+        revived = []
+        unmarked = []
         for index, (key, action, version_id) in enumerate(self.job):
-            if self._cancel_event.is_set():
-                raise TransferCancelled("cancelled")
             if action == "restore":
-                self.progress.emit(f"restoring {key} to version {version_id}")
-                self.data_model.make_version_current(
-                    key, version_id, log_fn=self.progress.emit)
-                restored += 1
-                self.item_done.emit(index)
+                revived.append((index, key, version_id))
+            elif action == "unmark":
+                # The marker hiding an object, chosen in the versions
+                # browser: removing it brings the object back.
+                unmarked.append((index, (key, version_id, True, 0)))
             elif action == "delete":
                 doomed.append((index, key))
             else:
                 self.item_done.emit(index)
+
+        finished = []
+
+        def _restore_one(row):
+            index, key, version_id = row
+            self.progress.emit(f"restoring {key} to version {version_id}")
+            self.data_model.make_version_current(
+                key, version_id, log_fn=self.progress.emit)
+            finished.append(index)
+
+        # Each restore is a copy of one version onto its key: independent of
+        # every other row, so they need not queue behind one another.
+        try:
+            run_parallel(revived, _restore_one, self._edit_workers,
+                         cancel_event=self._cancel_event)
+        finally:
+            # Also on a failure: the rows that did finish are not run again
+            # by a resume.
+            for index in sorted(finished):
+                self.item_done.emit(index)
+        if self._cancel_event.is_set():
+            raise TransferCancelled("cancelled")
+        restored = len(revived)
         # Rolling a folder back past files added since was one DeleteObject
         # per file. delete_exact sends the exact keys (folder markers too,
         # never a prefix walk) in DeleteObjects batches; without a VersionId
@@ -1032,42 +1253,234 @@ class Worker(QObject):
             for index, _ in doomed:
                 self.item_done.emit(index)
         deleted = len(doomed)
+        failures = []
+        if unmarked:
+            failures = self.data_model.purge_versions(
+                [row for _, row in unmarked], log_fn=self.progress.emit,
+                cancel_event=self._cancel_event,
+                done_cb=lambda at: self.item_done.emit(unmarked[at][0]))
         self.progress.emit(
-            f"point-in-time restore: {restored} restored, {deleted} marked "
-            "deleted")
+            f"version restore: {restored} restored, {deleted} marked "
+            f"deleted, {len(unmarked) - len(failures)} delete marker(s) "
+            "removed")
+        if failures:
+            self._report_failures(
+                [f"{key}: {reason}" for key, _version, reason in failures],
+                "delete marker(s) could not be removed")
+
+    def _report_failures(self, failures, what):
+        more = len(failures) - 10
+        self.error.emit(
+            f"{len(failures)} {what}:\n\n" + "\n".join(failures[:10])
+            + (f"\n… and {more} more (see the log)" if more > 0 else ""))
+
+    def _edit_objects(self, what, apply):
+        """
+        ``apply(key, storage_class, *row_args)`` for every object of rows
+        ``(key, is_folder, *row_args)``; returns how many ended in each of
+        the outcomes it names.
+
+        One object's refusal is recorded and the rest go on. A refusal that
+        would meet every object (BulkUnsupported) ends the job instead of
+        being repeated a hundred thousand times.
+        """
+        counts = {}
+        failures = []
+        lock = threading.Lock()
+        for index, row in enumerate(self.job):
+            if self._cancel_event.is_set():
+                raise TransferCancelled("cancelled")
+            key, is_folder, *args = row
+            failed_before = len(failures)
+
+            def _one(pair, args=args):
+                k, storage_class = pair
+                try:
+                    outcome = apply(k, storage_class, *args)
+                except (TransferCancelled, BulkUnsupported):
+                    raise
+                except Exception as exc:
+                    with lock:
+                        failures.append(f"{k}: {exc}")
+                    self.progress.emit(f"{what} failed for {k}: {exc}")
+                    return
+                with lock:
+                    counts[outcome] = counts.get(outcome, 0) + 1
+                self.progress.emit(f"{what} {outcome}: {k}")
+
+            run_parallel(self._iter_objects_with_class(key, is_folder, index),
+                         _one, self._edit_workers,
+                         cancel_event=self._cancel_event)
+            # A row with a failure is not finished; see set_storage_class.
+            if len(failures) == failed_before:
+                self.item_done.emit(index)
+        summary = ", ".join(f"{n} {outcome}"
+                            for outcome, n in sorted(counts.items()))
+        self.progress.emit(
+            f"{what} done: {summary or 'nothing to do'}, "
+            f"{len(failures)} failed")
+        if failures:
+            self._report_failures(failures, f"object(s) failed ({what})")
+        return counts
+
+    @job_runner("metadata edit")
+    def set_metadata(self):
+        # job = [(key, is_folder, edit)], edit as core.bulk_edit makes it
+        def _apply(key, storage_class, edit):
+            if is_archived(storage_class):
+                return "archived"
+            return self.data_model.edit_object_metadata(
+                key, edit, log_fn=self.progress.emit)
+
+        counts = self._edit_objects("metadata", _apply)
+        if counts.get("archived"):
+            self.progress.emit(
+                f"metadata: {counts['archived']} archived object(s) were "
+                "skipped; restore them or change their class first")
+
+    @job_runner("ACL change")
+    def set_acl(self):
+        # job = [(key, is_folder, canned_acl)]
+        def _apply(key, _storage_class, acl):
+            self.data_model.set_object_canned_acl(
+                key, acl, log_fn=self.progress.emit)
+            return "changed"
+
+        self._edit_objects("ACL", _apply)
+
+    @job_runner("legal hold")
+    def set_legal_hold(self):
+        # job = [(key, is_folder, on)]
+        def _apply(key, _storage_class, on):
+            self.data_model.bulk_legal_hold(
+                key, bool(on), log_fn=self.progress.emit)
+            return "held" if on else "released"
+
+        self._edit_objects("legal hold", _apply)
+
+    @job_runner("retention")
+    def set_retention(self):
+        # job = [(key, is_folder, mode, until_iso, bypass)]
+        def _apply(key, _storage_class, mode, until, bypass):
+            self.data_model.bulk_retention(
+                key, mode, until, bypass=bool(bypass),
+                log_fn=self.progress.emit)
+            return "locked"
+
+        self._edit_objects("retention", _apply)
+
+    @job_runner("version purge")
+    def purge_versions(self):
+        # job = [(key, version_id, is_marker, epoch)]
+        failures = self.data_model.purge_versions(
+            list(self.job), log_fn=self.progress.emit,
+            cancel_event=self._cancel_event, done_cb=self.item_done.emit)
+        self.progress.emit(
+            f"permanently deleted {len(self.job) - len(failures)} version(s), "
+            f"{len(failures)} failed")
+        if failures:
+            self._report_failures(
+                [f"{key} ({version}): {reason}"
+                 for key, version, reason in failures],
+                "version(s) could not be deleted")
+
+    @job_runner("version download")
+    def download_versions(self):
+        # job = [(key, version_id, local_path, size)]
+        total = max(1, sum(int(row[3] or 0) for row in self.job))
+        throttle = ProgressThrottle(total)
+        lock = threading.Lock()
+        moved = {}
+        failures = []
+
+        def _one(pair):
+            index, (key, version_id, path, _size) = pair
+
+            def _cb(_total, current, _key):
+                if self._cancel_event.is_set():
+                    raise TransferCancelled("cancelled")
+                with lock:
+                    moved[index] = max(moved.get(index, 0), int(current))
+                    done = sum(moved.values())
+                    due = throttle.due(done)
+                if due:
+                    self.batch_progress.emit(done, total)
+
+            self.progress.emit(f"downloading {key} ({version_id}) -> {path}")
+            try:
+                require_safe_local_destination(os.path.dirname(path), path)
+                self.data_model.download_object_version(
+                    key, version_id, path, progress_cb=_cb,
+                    cancel_event=self._cancel_event,
+                    log_fn=self.progress.emit)
+            except TransferCancelled:
+                raise
+            except Exception as exc:
+                with lock:
+                    failures.append(f"{key} ({version_id}): {exc}")
+                self.progress.emit(f"could not download {key}: {exc}")
+                return False
+
+        run_parallel(list(enumerate(enumerate(self.job))),
+                     self._tracked(_one), self._file_workers,
+                     cancel_event=self._cancel_event)
+        self.batch_progress.emit(sum(moved.values()), total)
+        if failures:
+            self._report_failures(
+                failures, "version(s) could not be downloaded")
 
     @job_runner("restore")
     def restore(self):
         # job = [(key, is_folder, days, tier)]
-        initiated = 0
-        skipped = 0
+        counts = {"initiated": 0, "skipped": 0, "not_archived": 0}
         failures = []
+        lock = threading.Lock()
         for index, (key, is_folder, days, tier) in enumerate(self.job):
             if self._cancel_event.is_set():
                 raise TransferCancelled("cancelled")
             failed_before = len(failures)
-            for k in self._iter_object_keys(key, is_folder):
+
+            def _one(pair, days=days, tier=tier):
+                k, storage_class = pair
+                if storage_class in NEVER_ARCHIVED_CLASSES:
+                    # A whole-folder restore meets every STANDARD object in
+                    # it; each used to cost a request sent to be refused.
+                    with lock:
+                        counts["skipped"] += 1
+                        counts["not_archived"] += 1
+                    return
                 ok, reason = self.data_model.restore_object(
                     k, days=days, tier=tier
                 )
                 if ok:
-                    initiated += 1
+                    with lock:
+                        counts["initiated"] += 1
                     self.progress.emit(f"restore initiated: {k}")
                 elif self._restore_refusal_is_a_skip(reason):
-                    skipped += 1
+                    with lock:
+                        counts["skipped"] += 1
                     self.progress.emit(f"restore skipped ({reason}): {k}")
                 else:
                     # AccessDenied, a throttle, a dropped connection: the
                     # restore was not started. Counted as "skipped", a job
                     # in which every request was refused ended "done".
-                    failures.append(f"{k}: {reason}")
+                    with lock:
+                        failures.append(f"{k}: {reason}")
                     self.progress.emit(f"restore failed ({reason}): {k}")
+
+            run_parallel(self._iter_objects_with_class(key, is_folder, index),
+                         _one,
+                         self._edit_workers, cancel_event=self._cancel_event)
             # As in set_storage_class: a row with a failure is not finished.
             if len(failures) == failed_before:
                 self.item_done.emit(index)
+        if counts["not_archived"]:
+            self.progress.emit(
+                f"restore: {counts['not_archived']} object(s) are not in an "
+                "archive class and were left alone")
         self.progress.emit(
-            f"restore done: {initiated} initiated, {skipped} skipped, "
-            f"{len(failures)} failed"
+            f"restore done: {counts['initiated']} initiated, "
+            f"{counts['skipped']} skipped, {len(failures)} failed"
         )
         if failures:
             self.error.emit(

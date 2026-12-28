@@ -10,12 +10,14 @@ import os
 import socket
 import ssl
 import threading
+import time
 from boto3.exceptions import RetriesExceededError
 from boto3.s3.transfer import (
     BaseSubscriber, ProgressCallbackInvoker, S3TransferRetriesExceededError,
     TransferManager,
 )
-from core.errors import DownloadIncomplete, TransferCancelled
+from core.errors import (
+    DownloadIncomplete, TransferCancelled, is_transient_error)
 from core.integrity import etag_is_opaque
 from s3.common import (
     CHECKSUM_DIGESTS, _BotoProgressAdapter, plan_prefix_download,
@@ -147,7 +149,7 @@ class DownloadMixin:
 
     def download_file(self, key: str, local_name: str, folder_path: str,
                       progress_cb=None, cancel_event=None, log_fn=None,
-                      size=None, entries=None):
+                      size=None, entries=None, mtime=None):
         """
         Download a single file or a whole prefix.
         - If local_name is truthy: single object -> local_name
@@ -265,7 +267,8 @@ class DownloadMixin:
         self._download_object(key, local_name, size=_known_size(size),
                               progress_cb=progress_cb,
                               cancel_event=cancel_event, log_fn=log_fn,
-                              fetch=_download_one, local_root=folder_path)
+                              fetch=_download_one, local_root=folder_path,
+                              mtime=mtime)
 
     def _managed_download(self, bucket, key, out_path, size, callback):
         """
@@ -300,7 +303,7 @@ class DownloadMixin:
 
     def _download_object(self, key, out_path, size=None, progress_cb=None,
                          cancel_event=None, log_fn=None, fetch=None,
-                         local_root=None):
+                         local_root=None, mtime=None):
         """
         Download one object the way every download should behave: resumable
         when it is large, verified when verification is on.
@@ -321,8 +324,11 @@ class DownloadMixin:
         require_safe_local_destination(local_root, out_path)
         head = None
         ranged = size is None or int(size) >= int(self.resume_threshold)
+        # A small object of known size is one GET, and that GET's own reply
+        # carries everything a HEAD would have said.
+        direct = not ranged and self._can_download_directly(size)
 
-        if ranged or self.verify_downloads:
+        if ranged or (self.verify_downloads and not direct):
             if cancel_event is not None and cancel_event.is_set():
                 raise TransferCancelled("cancelled")
             for attempt in (1, 2):
@@ -366,6 +372,7 @@ class DownloadMixin:
                 cancel_event=cancel_event, log_fn=log_fn, head=head,
                 local_root=local_root,
             )
+            self._stamp_mtime(out_path, head, mtime)
             return
 
         # With verification on, the bytes land beside the destination and are
@@ -374,8 +381,15 @@ class DownloadMixin:
         staged = (self._resume_paths(out_path)[0] if self.verify_downloads
                   else out_path)
         require_safe_local_destination(local_root, staged)
+        digests = None
         try:
-            fetch(self.bucket, key, staged, size)
+            if direct:
+                head, digests = self._direct_download_with_rebind(
+                    key, staged, size, progress_cb=progress_cb,
+                    cancel_event=cancel_event, log_fn=log_fn)
+                etag = self.normalize_etag(head.get("ETag"))
+            else:
+                fetch(self.bucket, key, staged, size)
 
             # Verified while it is still the staged file. A mismatch found
             # after the file is under its final name leaves the bad bytes
@@ -398,7 +412,8 @@ class DownloadMixin:
                                f"its stored digest could not be read ({exc})")
             if self.verify_downloads and (etag or head):
                 if not self.verify_download(staged, etag, head=head,
-                                            log_fn=log_fn, key=key):
+                                            log_fn=log_fn, key=key,
+                                            digests=digests):
                     raise Exception(
                         f"Checksum mismatch after downloading '{key}'; the "
                         "local file did not match the object's stored digest "
@@ -414,6 +429,182 @@ class DownloadMixin:
         if staged != out_path:
             require_safe_local_destination(local_root, out_path)
             os.replace(staged, out_path)
+        self._stamp_mtime(out_path, head, mtime)
+
+    def _stamp_mtime(self, path, head=None, mtime=None):
+        """
+        Give a downloaded file the object's LastModified as its mtime.
+
+        Left at "now", the file is newer than the object it is a copy of, so
+        the next upload sync sends every one of them back; and the object,
+        written by that upload, is then newer than the file, so the next
+        download sync fetches them all again. The same instant on both sides
+        is what lets a sync see that nothing changed.
+
+        Best effort: a filesystem that will not take the time still has the
+        file.
+        """
+        if not getattr(self, "preserve_mtime", True):
+            return
+        when = mtime if mtime is not None else (head or {}).get("LastModified")
+        if when is None:
+            return
+        try:
+            stamp = when.timestamp() if hasattr(when, "timestamp") else float(when)
+            os.utime(path, (stamp, stamp))
+        except (OSError, ValueError, TypeError, OverflowError):
+            pass
+
+    def _can_download_directly(self, size) -> bool:
+        """Whether one plain GET is the right way to fetch an object."""
+        known = _known_size(size)
+        return (known is not None
+                and known < int(self.transfer_cfg_download.multipart_threshold)
+                and isinstance(self.client, botocore.client.BaseClient))
+
+    def _direct_download_with_rebind(self, key, out_path, size,
+                                     progress_cb=None, cancel_event=None,
+                                     log_fn=None):
+        """_direct_download, retried once after a region error."""
+        try:
+            return self._direct_download(
+                key, out_path, size, progress_cb=progress_cb,
+                cancel_event=cancel_event, log_fn=log_fn)
+        except TransferCancelled:
+            raise
+        except Exception as exc:
+            if not self._is_region_error(exc):
+                raise
+            if log_fn:
+                log_fn(f"Region error downloading '{key}': {exc}")
+            self.rebind_bucket(log_fn=log_fn)
+            return self._direct_download(
+                key, out_path, size, progress_cb=progress_cb,
+                cancel_event=cancel_event, log_fn=log_fn)
+
+    def _direct_download(self, key, out_path, size, progress_cb=None,
+                         cancel_event=None, log_fn=None):
+        """
+        One object with one GetObject, written through a temporary sibling.
+
+        Returns ``(reply, digests)``: the GET's reply without its body, which
+        has every field a HeadObject has, and — when verification is on —
+        the digests of the bytes as they were written.
+
+        The managed transfer spends a thread pool per file on this, and
+        verification on top of it spent a HEAD before and a second read of
+        the file after. Here the reply that brings the bytes also brings the
+        ETag, the stored checksum and the modification time, and the bytes
+        are hashed on their way to the disk.
+        """
+        verify = bool(self.verify_downloads)
+        params = dict(Bucket=self.bucket, Key=key)
+        total = max(1, int(size or 0))
+        reported = 0            # high-water mark: a retry re-reads, not re-bills
+        staged = f"{out_path}.{os.urandom(4).hex()}.s3ducktmp"
+        try:
+            for attempt in range(1, self.RANGE_READ_ATTEMPTS + 1):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise TransferCancelled("cancelled")
+                try:
+                    reply = self._get_for_download(params, verify)
+                    hashers = self._download_hashers(reply) if verify else {}
+                    body = reply.pop("Body")
+                    written = 0
+                    try:
+                        with open(staged, "wb") as handle:
+                            while True:
+                                if (cancel_event is not None
+                                        and cancel_event.is_set()):
+                                    raise TransferCancelled("cancelled")
+                                block = body.read(256 * 1024)
+                                if not block:
+                                    break
+                                handle.write(block)
+                                for hasher in hashers.values():
+                                    hasher.update(block)
+                                written += len(block)
+                                fresh = written - reported
+                                if fresh > 0:
+                                    reported = written
+                                    if self.rate_limiter is not None:
+                                        self.rate_limiter.consume(fresh)
+                                    if progress_cb is not None:
+                                        progress_cb(total, min(written, total),
+                                                    key)
+                    finally:
+                        body.close()
+                    expected = reply.get("ContentLength")
+                    if expected is not None and int(expected) != written:
+                        raise botocore.exceptions.IncompleteReadError(
+                            actual_bytes=written, expected_bytes=int(expected))
+                    break
+                except TransferCancelled:
+                    raise
+                except Exception as exc:
+                    # The network's failures are worth another GET; the
+                    # disk's and the service's own answers are not.
+                    retryable = (is_transient_error(exc) or isinstance(
+                        exc, (ConnectionError, TimeoutError, ssl.SSLError,
+                              botocore.exceptions.HTTPClientError,
+                              botocore.exceptions.IncompleteReadError,
+                              botocore.exceptions.ResponseStreamingError)))
+                    if not retryable or attempt == self.RANGE_READ_ATTEMPTS:
+                        raise
+                    if log_fn:
+                        log_fn(f"download of '{key}' interrupted ({exc}); "
+                               f"retry {attempt} of "
+                               f"{self.RANGE_READ_ATTEMPTS - 1}")
+                delay = min(8.0, 0.5 * (2 ** (attempt - 1)))
+                if cancel_event is not None:
+                    if cancel_event.wait(delay):
+                        raise TransferCancelled("cancelled")
+                else:
+                    time.sleep(delay)
+            os.replace(staged, out_path)
+        finally:
+            if os.path.lexists(staged):
+                self._discard_files(staged)
+        digests = {}
+        for name, hasher in hashers.items():
+            digests[name] = (hasher.hexdigest() if name == "MD5"
+                             else hasher.b64())
+        return reply, digests
+
+    def _get_for_download(self, params, verify):
+        """GetObject, asking for the stored checksum when it will be used."""
+        if not verify:
+            return self.client.get_object(**params)
+        try:
+            return self.client.get_object(ChecksumMode="ENABLED", **params)
+        except TransferCancelled:
+            raise
+        except botocore.exceptions.ClientError as exc:
+            code = (exc.response.get("Error") or {}).get("Code", "")
+            # Only a backend that does not know the parameter is asked again
+            # without it; a missing key or a refusal is the answer.
+            if (self._is_region_error(exc)
+                    or code not in ("InvalidArgument", "NotImplemented",
+                                    "InvalidRequest", "MalformedXML")):
+                raise
+            return self.client.get_object(**params)
+
+    def _download_hashers(self, reply) -> dict:
+        """
+        Digest objects for what verify_download will want of this object:
+        an MD5 for a plain ETag, and the stored checksum's own algorithm when
+        it is one this machine can compute over the whole object.
+        """
+        hashers = {}
+        if (not etag_is_opaque(reply)
+                and self.etag_is_md5(self.normalize_etag(reply.get("ETag")))):
+            hashers["MD5"] = hashlib.md5()
+        algorithm, expected = self.stored_checksum(reply)
+        factory = CHECKSUM_DIGESTS.get(algorithm) if algorithm else None
+        if (factory is not None and expected
+                and not self.checksum_is_composite(expected)):
+            hashers[algorithm] = factory()
+        return hashers
 
     @staticmethod
     def _digest_range(handle, length, algorithm) -> tuple:
@@ -441,7 +632,7 @@ class DownloadMixin:
         return checksum, md5.digest()
 
     def verify_download(self, path, etag, head=None, log_fn=None,
-                        key="") -> bool:
+                        key="", digests=None) -> bool:
         """
         Check a downloaded file against the object's stored digest.
 
@@ -450,7 +641,12 @@ class DownloadMixin:
         per-part checksum or a multipart ETag is settled by asking the service
         for the object's real part boundaries; only when that is unavailable
         too does this report "not comparable" and pass.
+
+        *digests* are ones the caller computed while it wrote the file
+        (``{"MD5": hex, "<ALGORITHM>": base64}``); the file is only read
+        here for a digest that is not among them.
         """
+        digests = digests or {}
         version_id = str((head or {}).get("VersionId") or "")
         if version_id == "null":
             version_id = ""
@@ -479,7 +675,8 @@ class DownloadMixin:
                 if log_fn:
                     log_fn(f"checksum skipped (per-part {algorithm}): {path}")
             else:
-                actual = self.file_checksum(path, algorithm)
+                actual = (digests.get(algorithm)
+                          or self.file_checksum(path, algorithm))
                 if actual != expected:
                     if log_fn:
                         log_fn(f"CHECKSUM MISMATCH for {path}: "
@@ -495,6 +692,8 @@ class DownloadMixin:
             if getattr(self, "sse_c_key", b"") or (head or {}).get(
                     "SSECustomerAlgorithm"):
                 encrypted_by = "SSE-C"
+            elif (head or {}).get("StorageClass") == "EXPRESS_ONEZONE":
+                encrypted_by = "S3 Express"
             else:
                 encrypted_by = "SSE-KMS"
             if log_fn:
@@ -509,7 +708,7 @@ class DownloadMixin:
             if log_fn:
                 log_fn(f"checksum skipped (multipart ETag): {path}")
             return True
-        actual = self.file_md5(path)
+        actual = digests.get("MD5") or self.file_md5(path)
         expected = self.normalize_etag(etag)
         if actual != expected:
             if log_fn:
@@ -518,6 +717,13 @@ class DownloadMixin:
         if log_fn:
             log_fn(f"checksum ok: {path}")
         return True
+
+    # How often a ranged download makes its progress durable: after this
+    # many chunks or this many seconds, whichever comes first.
+    RESUME_CHECKPOINT_CHUNKS = 16
+    RESUME_CHECKPOINT_SECONDS = 1.0
+    # Tries per range before the download fails (the first one included).
+    RANGE_READ_ATTEMPTS = 4
 
     def _download_ranged(self, key, out_path, size, etag, progress_cb=None,
                          cancel_event=None, log_fn=None, head=None,
@@ -598,6 +804,15 @@ class DownloadMixin:
 
         state_lock = threading.Lock()
         transferred = sum(min(chunk_size, size - i * chunk_size) for i in done)
+        # Chunks written to the part file but not yet recorded. A chunk is
+        # only ever RECORDED after an fsync that followed its write: after a
+        # crash a chunk marked done but still zeros would be skipped on
+        # resume and renamed into place as a "success". Doing the fsync and
+        # the sidecar rewrite once per chunk, though, made every chunk wait
+        # on the disk under one lock; a crash now costs at most the last
+        # interval's chunks, which are simply fetched again.
+        landed = set()
+        checkpoint = {"at": time.monotonic()}
 
         def _save_meta():
             if not etag and not version:
@@ -610,6 +825,65 @@ class DownloadMixin:
                            "chunk_size": chunk_size,
                            "chunks": sorted(done)}, handle)
             os.replace(tmp, meta_path)
+
+        def _checkpoint_locked():
+            """Make the landed chunks durable, then say so. Lock held."""
+            if not landed:
+                return
+            handle.flush()
+            os.fsync(handle.fileno())
+            done.update(landed)
+            landed.clear()
+            _save_meta()
+            checkpoint["at"] = time.monotonic()
+
+        def _read_range(params, start, end):
+            """
+            One range's bytes, retried when the connection lets go.
+
+            botocore retries a request that fails to start; a body that
+            stops half way is the caller's problem, and a single dropped
+            stream used to fail a download that was hours in.
+            """
+            for attempt in range(1, self.RANGE_READ_ATTEMPTS + 1):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise TransferCancelled("cancelled")
+                try:
+                    try:
+                        resp = self.client.get_object(**params)
+                    except botocore.exceptions.ClientError as exc:
+                        if etag and precondition_failed(exc):
+                            raise ObjectChangedDuringDownload(
+                                f"'{key}' changed on the server while it was "
+                                "being downloaded; the partial download was "
+                                "discarded. Download it again to get the new "
+                                "version.") from exc
+                        raise
+                    body = resp["Body"]
+                    try:
+                        data = body.read()
+                    finally:
+                        body.close()
+                    return resp, data
+                except (ObjectChangedDuringDownload, TransferCancelled):
+                    raise
+                except Exception as exc:
+                    retryable = (is_transient_error(exc) or isinstance(
+                        exc, (ConnectionError, TimeoutError, ssl.SSLError,
+                              botocore.exceptions.HTTPClientError,
+                              botocore.exceptions.ResponseStreamingError)))
+                    if not retryable or attempt == self.RANGE_READ_ATTEMPTS:
+                        raise
+                    if log_fn:
+                        log_fn(f"bytes {start}-{end} of '{key}' failed "
+                               f"({exc}); retry {attempt} of "
+                               f"{self.RANGE_READ_ATTEMPTS - 1}")
+                    delay = min(8.0, 0.5 * (2 ** (attempt - 1)))
+                    if cancel_event is not None:
+                        if cancel_event.wait(delay):
+                            raise TransferCancelled("cancelled")
+                    else:
+                        time.sleep(delay)
 
         changed = None
         handle = open(part_path, "r+b")
@@ -631,21 +905,7 @@ class DownloadMixin:
                     params["VersionId"] = version
                 if etag:
                     params["IfMatch"] = f'"{etag}"'
-                try:
-                    resp = self.client.get_object(**params)
-                except botocore.exceptions.ClientError as exc:
-                    if etag and precondition_failed(exc):
-                        raise ObjectChangedDuringDownload(
-                            f"'{key}' changed on the server while it was "
-                            "being downloaded; the partial download was "
-                            "discarded. Download it again to get the new "
-                            "version.") from exc
-                    raise
-                body = resp["Body"]
-                try:
-                    data = body.read()
-                finally:
-                    body.close()
+                resp, data = _read_range(params, start, end)
                 self._check_ranged_reply(key, resp, start, end, data)
                 if self.rate_limiter is not None:
                     self.rate_limiter.consume(len(data))
@@ -653,13 +913,11 @@ class DownloadMixin:
                     require_safe_local_destination(root, part_path)
                     handle.seek(start)
                     handle.write(data)
-                    handle.flush()
-                    # On disk before the sidecar says so: after a crash a
-                    # chunk marked done but still zeros would be skipped on
-                    # resume and renamed into place as a "success".
-                    os.fsync(handle.fileno())
-                    done.add(index)
-                    _save_meta()
+                    landed.add(index)
+                    if (len(landed) >= self.RESUME_CHECKPOINT_CHUNKS
+                            or (time.monotonic() - checkpoint["at"])
+                            >= self.RESUME_CHECKPOINT_SECONDS):
+                        _checkpoint_locked()
                     transferred += len(data)
                     current = transferred
                 if progress_cb is not None:
@@ -667,10 +925,29 @@ class DownloadMixin:
 
             pending = [i for i in range(total_chunks) if i not in done]
             try:
-                run_parallel(pending, _fetch, self.parallel_files,
+                # Connections per file, as uploads and copies use. This used
+                # the files-in-flight setting, so "one file at a time" made
+                # every large download single-stream whatever the other
+                # setting said, and a folder download fanned out by its
+                # square.
+                run_parallel(pending, _fetch, self.transfer_concurrency,
                              cancel_event=cancel_event)
             except ObjectChangedDuringDownload as exc:
                 changed = exc
+            except BaseException:
+                # What landed is kept for the resume, if the disk allows;
+                # the failure that ended the download is the one to report.
+                with state_lock:
+                    try:
+                        _checkpoint_locked()
+                    except OSError:
+                        pass
+                raise
+            else:
+                # Not forgiven here: bytes the disk refused must not be
+                # renamed into place as a finished download.
+                with state_lock:
+                    _checkpoint_locked()
         finally:
             handle.close()
 

@@ -5,7 +5,7 @@ import types
 import unittest
 import ui.dialogs.preview as preview
 from properties_window import PropertiesWindow
-from tests.support import _FakePropsModel, _ensure_qapp
+from tests.support import _FakePropsModel, _ensure_qapp, _pump
 from unittest.mock import patch
 from workers.transfer import Worker
 
@@ -19,6 +19,8 @@ class PropertiesRowsTests(unittest.TestCase):
     def _rows(self, head):
         dlg = PropertiesWindow(None, settings=(_FakePropsModel(head=head), "k.txt"))
         self.addCleanup(dlg.close)
+        # The HEAD is read on a worker thread; the rows follow it.
+        _pump(self._app, lambda: dlg._head_thread is None)
         return dlg.encryption.text(), dlg.replication.text()
 
     def test_encryption_and_replication_come_from_the_head(self):
