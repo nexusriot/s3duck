@@ -191,7 +191,9 @@ class CredentialSource(botocore.credentials.Credentials):
         """Have *client* renew and resend when the service says "expired"."""
         events = client.meta.events
         events.register("before-sign.s3", self._stamp)
-        events.register("needs-retry.s3", self._on_response)
+        # First, because the first handler with an opinion decides: newer
+        # botocore retries an expired token too, with the same refused keys.
+        events.register_first("needs-retry.s3", self._on_response)
         return client
 
     def _stamp(self, request, **_kwargs):
@@ -199,7 +201,13 @@ class CredentialSource(botocore.credentials.Credentials):
 
     def _on_response(self, response=None, operation=None, request_dict=None,
                      **_kwargs):
-        """0 to send the request again, signed anew; None to leave it."""
+        """
+        0 to send the request again, signed anew; None to leave it to botocore.
+
+        Raises the service's answer when newer keys cannot help. Newer botocore
+        would otherwise resend with the refused ones, and no return value stops
+        it everywhere: older versions take False for "retry now".
+        """
         if not response or request_dict is None:
             return None
         http, parsed = response
@@ -216,11 +224,16 @@ class CredentialSource(botocore.credentials.Credentials):
             return None
         context = request_dict.setdefault("context", {})
         resends = context.get(_CONTEXT_RESENDS, 0)
-        if resends >= MAX_RESENDS:
+        if resends < MAX_RESENDS:
+            context[_CONTEXT_RESENDS] = resends + 1
+            seen = context.get(_CONTEXT_GENERATION, self.generation)
+            if self.recover(seen, name):
+                return 0
+        if silent:
+            # The bare 400 may be about something else, such as the region,
+            # which stays botocore's to sort out.
             return None
-        context[_CONTEXT_RESENDS] = resends + 1
-        seen = context.get(_CONTEXT_GENERATION, self.generation)
-        return 0 if self.recover(seen, name) else None
+        raise botocore.exceptions.ClientError(parsed, name)
 
     def _past_end(self) -> bool:
         expires = self.expires

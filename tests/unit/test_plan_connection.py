@@ -286,9 +286,14 @@ class RenewalTests(unittest.TestCase):
         model = _minting_model([old, old, old], first=old, bucket="b")
         wire = Wire(lambda _r: EXPIRED)
         wire.watch(model)
+        # Newer botocore retries an expired token by itself; stand in for it
+        # so that the pinned one covers this too.
+        model.client.meta.events.register(
+            "needs-retry.s3",
+            lambda attempts, **_kwargs: 0 if attempts < 5 else None)
         with self.assertRaises(botocore.exceptions.ClientError):
             model.client.get_object(Bucket="b", Key="k")
-        self.assertLessEqual(len(wire.requests), 3)
+        self.assertEqual(1, len(wire.requests))
 
     def test_other_refusals_are_left_alone(self):
         model = _minting_model([_keys("NEW")], bucket="b")
