@@ -23,6 +23,7 @@ import os
 
 from PyQt6.QtGui import QAction, QContextMenuEvent
 
+from core.archive import is_zip_name
 from core.trash import in_trash
 from model import FSObjectType
 from ui.dialogs.reports import select_format
@@ -164,7 +165,9 @@ def _listing_menu(window, builder, ixs, entry, raw_name, upload_path, key,
                     "Download with filter…",
                     lambda: window.download_filtered(), mutates=False)
         if is_file:
-            builder.add("document-open", "folder_24px.svg", "Open / preview",
+            builder.add("document-open", "folder_24px.svg",
+                        "Browse archive…" if is_zip_name(key)
+                        else "Open / preview",
                         lambda: window.open_or_preview(key), mutates=False)
             builder.add("document-open-recent", "document_24px.svg",
                         "Versions…", lambda: window.show_versions(key),

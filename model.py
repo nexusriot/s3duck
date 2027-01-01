@@ -20,6 +20,7 @@ from s3.common import (  # noqa: F401  (re-exported: model is the front door)
 )
 from s3.access import AccessMixin
 from s3.access_logs import AccessLogsMixin
+from s3.archive import ArchiveMixin
 from s3.batch import BatchOpsMixin
 from s3.binding import BindingMixin, shared_session
 from s3.bucket_admin import BucketAdminMixin
@@ -68,6 +69,7 @@ class Model(
     AccessLogsMixin,
     VaultMixin,
     BulkEditMixin,
+    ArchiveMixin,
 ):
     # Parallel multipart threads per transfer; user-tunable at runtime via
     # set_transfer_concurrency ("Transfer settings…" in the UI).

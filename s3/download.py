@@ -735,6 +735,62 @@ class DownloadMixin:
     # Tries per range before the download fails (the first one included).
     RANGE_READ_ATTEMPTS = 4
 
+    def _read_range(self, params, start, end, cancel_event=None,
+                    log_fn=None):
+        """
+        One range's bytes, retried when the connection lets go.
+
+        botocore retries a request that fails to start; a body that
+        stops half way is the caller's problem, and a single dropped
+        stream used to fail a download that was hours in.
+        """
+        key = params["Key"]
+        for attempt in range(1, self.RANGE_READ_ATTEMPTS + 1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise TransferCancelled("cancelled")
+            try:
+                try:
+                    resp = self.client.get_object(**params)
+                except botocore.exceptions.ClientError as exc:
+                    if params.get("IfMatch") and precondition_failed(exc):
+                        raise ObjectChangedDuringDownload(
+                            f"'{key}' changed on the server while it was "
+                            "being downloaded; the partial download was "
+                            "discarded. Download it again to get the new "
+                            "version.") from exc
+                    raise
+                body = resp["Body"]
+                try:
+                    # Refused before it is read: all of a large object would
+                    # otherwise go into memory to be thrown away.
+                    sent = resp.get("ContentLength")
+                    if isinstance(sent, int) and sent > end - start + 1:
+                        self._check_ranged_reply(
+                            key, resp, start, end, range(sent))
+                    data = body.read()
+                finally:
+                    body.close()
+                return resp, data
+            except (ObjectChangedDuringDownload, TransferCancelled):
+                raise
+            except Exception as exc:
+                retryable = (is_transient_error(exc) or isinstance(
+                    exc, (ConnectionError, TimeoutError, ssl.SSLError,
+                          botocore.exceptions.HTTPClientError,
+                          botocore.exceptions.ResponseStreamingError)))
+                if not retryable or attempt == self.RANGE_READ_ATTEMPTS:
+                    raise
+                if log_fn:
+                    log_fn(f"bytes {start}-{end} of '{key}' failed "
+                           f"({exc}); retry {attempt} of "
+                           f"{self.RANGE_READ_ATTEMPTS - 1}")
+                delay = min(8.0, 0.5 * (2 ** (attempt - 1)))
+                if cancel_event is not None:
+                    if cancel_event.wait(delay):
+                        raise TransferCancelled("cancelled")
+                else:
+                    time.sleep(delay)
+
     def _download_ranged(self, key, out_path, size, etag, progress_cb=None,
                          cancel_event=None, log_fn=None, head=None,
                          local_root=None):
@@ -847,54 +903,6 @@ class DownloadMixin:
             _save_meta()
             checkpoint["at"] = time.monotonic()
 
-        def _read_range(params, start, end):
-            """
-            One range's bytes, retried when the connection lets go.
-
-            botocore retries a request that fails to start; a body that
-            stops half way is the caller's problem, and a single dropped
-            stream used to fail a download that was hours in.
-            """
-            for attempt in range(1, self.RANGE_READ_ATTEMPTS + 1):
-                if cancel_event is not None and cancel_event.is_set():
-                    raise TransferCancelled("cancelled")
-                try:
-                    try:
-                        resp = self.client.get_object(**params)
-                    except botocore.exceptions.ClientError as exc:
-                        if etag and precondition_failed(exc):
-                            raise ObjectChangedDuringDownload(
-                                f"'{key}' changed on the server while it was "
-                                "being downloaded; the partial download was "
-                                "discarded. Download it again to get the new "
-                                "version.") from exc
-                        raise
-                    body = resp["Body"]
-                    try:
-                        data = body.read()
-                    finally:
-                        body.close()
-                    return resp, data
-                except (ObjectChangedDuringDownload, TransferCancelled):
-                    raise
-                except Exception as exc:
-                    retryable = (is_transient_error(exc) or isinstance(
-                        exc, (ConnectionError, TimeoutError, ssl.SSLError,
-                              botocore.exceptions.HTTPClientError,
-                              botocore.exceptions.ResponseStreamingError)))
-                    if not retryable or attempt == self.RANGE_READ_ATTEMPTS:
-                        raise
-                    if log_fn:
-                        log_fn(f"bytes {start}-{end} of '{key}' failed "
-                               f"({exc}); retry {attempt} of "
-                               f"{self.RANGE_READ_ATTEMPTS - 1}")
-                    delay = min(8.0, 0.5 * (2 ** (attempt - 1)))
-                    if cancel_event is not None:
-                        if cancel_event.wait(delay):
-                            raise TransferCancelled("cancelled")
-                    else:
-                        time.sleep(delay)
-
         changed = None
         handle = open(part_path, "r+b")
         try:
@@ -915,7 +923,8 @@ class DownloadMixin:
                     params["VersionId"] = version
                 if etag:
                     params["IfMatch"] = f'"{etag}"'
-                resp, data = _read_range(params, start, end)
+                resp, data = self._read_range(
+                    params, start, end, cancel_event, log_fn)
                 self._check_ranged_reply(key, resp, start, end, data)
                 if self.rate_limiter is not None:
                     self.rate_limiter.consume(len(data))

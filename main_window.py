@@ -67,6 +67,7 @@ from ui.window.sync_jobs import SyncJobsMixin
 from ui.window.two_way import TwoWaySyncMixin
 from ui.window.usage import UsageMixin
 from ui.window.vault import VaultWindowMixin
+from ui.window.archives import ArchivesMixin
 from ui.window.version_browser import VersionBrowserMixin
 from ui.window.watch import WatchMixin
 from ui.constants import (
@@ -108,6 +109,7 @@ from ui.widgets.second_pane import SecondPane  # noqa: F401
 from workers.transfer import Worker  # noqa: F401  (re-exported)
 # Pure domain logic, extracted to core/. Re-exported here because the
 # window and the dialogs are still its callers; the names are unchanged.
+from core.archive import is_zip_name
 from core.naming import (  # noqa: F401
     _to_epoch, categorize_key, _human_bytes, _dest_inside_source,
 )
@@ -182,6 +184,7 @@ class MainWindow(
     BulkEditWindowMixin,
     FilteredTransferMixin,
     VersionBrowserMixin,
+    ArchivesMixin,
     ExternalEditMixin,
     TwoWaySyncMixin,
     SyncJobsMixin,
@@ -2380,6 +2383,7 @@ class MainWindow(
         try:
             self.shutdown_thumbnails()
             self.close_version_browsers()
+            self.close_archives()
             self.join_two_way_threads()
         except Exception:
             pass
@@ -2799,8 +2803,12 @@ class MainWindow(
         TagsDialog(self, self.data_model, key).exec()
 
     def open_or_preview(self, key: str):
-        """Open the in-app preview for a single file object."""
+        """Open the in-app preview for a single file object; a ZIP is
+        listed instead."""
         if not key or key.endswith("/") or key == UP_ENTRY_LABEL:
+            return
+        if is_zip_name(key):
+            self.open_archive(key)
             return
         dlg = PreviewDialog(self, self.data_model, key)
         try:

@@ -86,6 +86,7 @@ The full feature list, with the details and the reasons behind them.
 - **Create folder** — creates an S3 prefix placeholder
 - **Preview / open** — double-click a file to preview images, text, **PDFs** and syntax-highlighted code in-app, with a **hex dump** for binaries; anything can still be opened with the OS default application
 - **Table preview** — a CSV, TSV or JSON Lines object opens as a table: click a column to sort (again to reverse, a third time for the file's own order), type under it to filter, `Ctrl+C` copies the selected cells. A filter is text to look for, or `>10`, `<=2026-01-31`, `=exact`, `!=this`, and `=` alone for empty; filters on several columns all have to match. Numbers sort by value, a CSV's separator (comma, semicolon, tab or bar) is recognised, and every cell is shown as it is written in the file, so an ID keeps its leading zeros. Like the text preview it reads the first 1 MB; for a larger object it says so, leaves out the record that was cut, and sorting and filters cover only the rows read — S3 Select queries the whole object. "Show as text" switches to the raw text, and editing happens there (`core/table.py`, `ui/widgets/data_table.py`)
+- **Browse archives** — double-clicking a ZIP (also `.jar`, `.war`, `.apk`, `.whl`, `.cbz` and similar) lists what is in it: walk its folders, find a file by name, preview one, or extract a selection or everything. Only the parts needed are read, as byte ranges: the table of contents from the end of the object, then the bytes of the files asked for, neighbouring small ones together. Every read is pinned to the version that was opened, each file is checked against its checksum and appears under its own name only when complete. Files that cannot be taken out are named with the reason: encrypted ones, unusual packing methods, symbolic links, and names that would land outside the chosen folder. Extraction runs in the archive's own window, not in the transfer queue, and cannot be resumed (`core/archive.py`, `s3/archive.py`, `ui/dialogs/archive.py`)
 - **Audio and video preview** — common audio and video formats play in the preview with play/pause and a seek bar. The player streams from a presigned link instead of downloading first, so only what is watched is transferred and seeking is a ranged GET (needs QtMultimedia; `python3-pyqt6.qtmultimedia` on Debian)
 - **S3 Select** ("Query with S3 Select…" on a CSV, TSV or JSON object, or the preview's Query button) — run SQL where the object is stored and get back only the matching rows, capped at 1 MiB; a backend without S3 Select says so
 - **Edit in an external app** ("Edit in external app" on a file) — the object is downloaded and opened in its default application, and every save there is uploaded automatically with an `If-Match` on the ETag it was opened at. A save refused because someone else changed the object offers Overwrite, Save as a copy (beside it, named `… (conflict <time>)`) or Not now; changes not yet sent when the window closes or the profile switches are offered for upload first. Watching ends from the Tools menu (Tools → Stop external edits). Objects up to 100 MiB; a read-only profile opens a local copy only
@@ -191,6 +192,7 @@ s3duck/
 │   ├── treemap.py       Squarified treemap layout and prefix tree
 │   ├── usage_history.py Saved usage counts and what grew between two
 │   ├── formatting.py    Number and byte rendering
+│   ├── archive.py       Reading a ZIP by byte ranges
 │   ├── table.py         CSV, TSV and JSON Lines as a table: parse, sort, filter
 │   ├── entries.py       Item, FSObjectType, PrefixDownloadPlan
 │   ├── profile.py       ProfileSettings — one connection, by name not position
@@ -246,6 +248,7 @@ s3duck/
 │   ├── storage_rules.py Object Ownership and Intelligent-Tiering configurations
 │   ├── access_logs.py   Finding and reading server access logs
 │   ├── bulk.py          Bulk object edits and permanent version deletes
+│   ├── archive.py       Opening a ZIP object and extracting from it
 │   ├── vault.py         Encrypting uploads and decrypting downloads
 │   └── batch.py         S3 Batch Operations over s3control, account ID from STS
 │
@@ -267,7 +270,7 @@ s3duck/
 │   ├── widgets/         Listing view, charts, breadcrumb, second pane, queue
 │   │                    panel, profile picker, highlighters, click guard,
 │   │                    data table, usage chart
-│   └── dialogs/         Dialogs grouped by area (36 modules, 66 dialogs)
+│   └── dialogs/         Dialogs grouped by area (37 modules, 70 dialogs)
 ├── diagnostics.py       Qt plugin / icon / library report (Tools → Diagnostics)
 ├── utils.py             Shared helpers — Crypto and CredentialStore, Qt thread
 │                        plumbing, ~/.aws parsing, credential expiry, local tree scan
@@ -409,6 +412,9 @@ s3duck/
 | `BulkMetadataDialog`, `BulkAclDialog`, `BulkLegalHoldDialog`, `BulkRetentionDialog` | ui/dialogs/bulk_edit.py | One edit for a whole selection, counted before it is confirmed |
 | `TransferFilterDialog` | ui/dialogs/transfer_filter.py | Name, size and age rules for an upload or download |
 | `TypedConfirmDialog` | ui/dialogs/typed_confirm.py | A confirmation that has to be typed, for what cannot be undone |
+| `ArchiveDialog` | ui/dialogs/archive.py | What is in a ZIP object: folders, find, preview, extract |
+| `ArchivePreviewDialog` | ui/dialogs/archive.py | The preview for a file inside an archive, without editing, streaming or S3 Select |
+| `ArchiveMixin` | s3/archive.py | Opens a ZIP through pinned ranged reads |
 | `VersionBrowserDialog` | ui/dialogs/version_browser.py | Old versions and delete markers under a prefix: download, restore, delete for good |
 | `LifecyclePreviewDialog` | ui/dialogs/lifecycle_preview.py | What a lifecycle rule would delete or move, and what the count leaves out |
 | `TieringDialog` | ui/dialogs/tiering.py | One Intelligent-Tiering archive configuration |
@@ -656,6 +662,7 @@ window actually did:
 | `test_queue_pause.py` | A paused ranged download finishing from its partial file, a paused batch not rewriting the objects it had finished, and a paused job written down, offered after a restart, restored still paused and completed |
 | `test_dual_pane.py` | The second pane on another profile's bucket — a copy across, a move back that removes the original — and an upload from the local half after a rename |
 | `test_usage_history.py` | Two scans of a real bucket from the window and one from `s3duck-cli du --save`, in one history |
+| `test_archive.py` | A ZIP larger than what is read of it: listed, one file previewed, a folder extracted, and refused once replaced |
 | `test_table_preview.py` | A CSV larger than the preview limit as a table, and an edit saved from it |
 | `test_media_preview.py` | The player opening a real object through its presigned link |
 | `test_bucket_access.py` | The Access, Logging and Replication tabs rendered from the server's answers, and a policy template the service accepts |

@@ -279,8 +279,8 @@ class PreviewDialog(DialogDismissMixin, QDialog):
         lay.addLayout(controls)
         return page
 
-    def media_kind(self):
-        return media_kind(self._key)
+    def media_kind(self, content_type=""):
+        return media_kind(self._key, content_type)
 
     def _start_media(self):
         """
@@ -439,7 +439,7 @@ class PreviewDialog(DialogDismissMixin, QDialog):
         self._etag = str(result.get("etag") or "")
         ext = self._ext()
 
-        if QMediaPlayer is not None and media_kind(self._key, ctype):
+        if QMediaPlayer is not None and self.media_kind(ctype):
             # Only the stored Content-Type said this was media; stream it
             # rather than show the first megabyte as a hex dump.
             self._start_media()
