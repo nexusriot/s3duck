@@ -99,6 +99,9 @@ def _bucket_list_menu(window, builder, ixs, entry, writable, position) -> bool:
     if ixs and entry and getattr(entry, "t", None) == FSObjectType.BUCKET:
         builder.add("tab-new", "folder_24px.svg", "Open in new tab",
                     window.open_selection_in_new_tab, mutates=False)
+        builder.add("dialog-information", "info_24px.svg",
+                    "Bucket health check…", window.bucket_health,
+                    mutates=False)
         builder.add("edit-clear", "delete_24px.svg", "Empty bucket…",
                     window.empty_bucket_ui)
         builder.add("edit-delete", "delete_24px.svg", "Delete bucket…",

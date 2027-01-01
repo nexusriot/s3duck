@@ -302,6 +302,11 @@ class BucketSettingsDialog(QDialog):
         layout.addLayout(row)
         self.reload()
 
+    def show_tab(self, label):
+        for index in range(self.tabs.count()):
+            if self.tabs.tabText(index) == label:
+                self.tabs.setCurrentIndex(index)
+
     def _build_lifecycle(self):
         page = QWidget()
         self._rules = []

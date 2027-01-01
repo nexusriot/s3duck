@@ -137,6 +137,7 @@ The full feature list, with the details and the reasons behind them.
 - **Integrity manifest** (Tools → Export manifest…, then Tools → Verify against manifest…) — record what a prefix holds as a CSV, then later ask what has gone missing, been added, or changed. Both directions cost one listing, so it is affordable on a bucket you would never hash
 - **Usage history** (Tools → Usage history…, or History… in Bucket usage) — every usage scan is kept with the size of each folder directly under the place counted, and so is every inventory report read, under the report's own date. The view charts the total over time and, for any two counts (the newest and one a month older to begin with), lists which folders grew or shrank; choosing a folder charts it. Opening it starts no scan. `s3duck-cli du --save` adds to the same history from cron. CloudWatch's totals are left out: they include old versions, and beside a scan would read as growth. The largest 500 folders are kept by name and the rest as one sum, and a folder that may be in that sum is shown as unknown, never as empty (`core/usage_history.py`)
 - **Cost estimate** — on an AWS endpoint the usage report also prices the storage per class and shows what the STANDARD bytes would cost in IA, Glacier IR or Deep Archive, with the minimum-duration catch spelled out beside each one (storage only, us-east-1 list price)
+- **Bucket health check** (Tools → Bucket health check…, or on a bucket in the list) — one report on public access, default encryption, versioning, uploads abandoned for more than a week with the space they hold, and what the lifecycle rules leave uncovered: abandoned uploads, and old versions of a versioned bucket. Each finding is a problem, worth a look, fine or not checked, and has a button to the dialog that settles it. It only reads. A setting the credentials may not read is reported as not checked, with the permission that is missing, never as fine; single objects' own ACLs and the account-wide Block Public Access are not looked at, and the report says so where it matters (`core/bucket_health.py`, `s3/health.py`)
 - **Bucket settings** (Tools → Bucket settings…) — lifecycle rules with a real editor (transitions, expiration, noncurrent versions, aborting incomplete uploads), the CORS document, the bucket policy (read-only until you tick "Allow editing", and JSON-checked before it is sent), default encryption, the bucket's own tags, static-website hosting, transfer acceleration, **Object Ownership**, **Intelligent-Tiering archive tiers** (each configuration is its own document, so saving one leaves the others alone), a read-only view of the event notifications, **Block Public Access** (all four flags, or removing the bucket-level setting), **server access logging**, a read-only view of the **replication** rules, and Object Lock state — all read in one background pass. The policy tab's **Insert template…** merges a reviewed statement (make a prefix publicly readable, allow another AWS account, refuse plain HTTP) into the document by `Sid` instead of handing you a blank box. A rule filtered by tag or object size is listed and summarized but not editable here, because rebuilding it from the prefix form would silently widen it. **Preview…** counts what a rule would delete or move now and later, before it is saved: it follows S3's timing (ages rounded up to midnight UTC, old versions aged from their replacement, the 128 KB transition minimum) and lists what a listing cannot tell it, such as Object Lock
 - **Runtime profile switch** — switch S3 accounts without restarting the app
 - **Cached bucket bindings** — the proven endpoint/region/addressing combination per bucket is remembered, so reopening an off-region bucket skips the probe round trips
@@ -216,6 +217,7 @@ s3duck/
 │   ├── bulk_edit.py     What a bulk metadata/ACL/hold/retention edit changes
 │   ├── object_versions.py  Version rows, and what purging them leaves
 │   ├── batch_offer.py   When a bulk job is worth handing to S3 Batch Operations
+│   ├── bucket_health.py  Verdicts on a bucket's settings
 │   ├── bucket_metrics.py  Bucket totals out of CloudWatch answers
 │   ├── report_source.py Choosing an inventory report; settling a stale selection
 │   ├── lifecycle_preview.py  What a lifecycle rule would hit
@@ -244,6 +246,7 @@ s3duck/
 │   ├── access.py        ACLs, Block Public Access, logging, replication,
 │   │                    retention, presigned POST
 │   ├── reports.py       Inventory reports and S3 Select
+│   ├── health.py        Reading what the bucket health check judges
 │   ├── insights.py      CloudWatch totals, report scans, lifecycle preview
 │   ├── storage_rules.py Object Ownership and Intelligent-Tiering configurations
 │   ├── access_logs.py   Finding and reading server access logs
@@ -270,7 +273,7 @@ s3duck/
 │   ├── widgets/         Listing view, charts, breadcrumb, second pane, queue
 │   │                    panel, profile picker, highlighters, click guard,
 │   │                    data table, usage chart
-│   └── dialogs/         Dialogs grouped by area (37 modules, 70 dialogs)
+│   └── dialogs/         Dialogs grouped by area (38 modules, 71 dialogs)
 ├── diagnostics.py       Qt plugin / icon / library report (Tools → Diagnostics)
 ├── utils.py             Shared helpers — Crypto and CredentialStore, Qt thread
 │                        plumbing, ~/.aws parsing, credential expiry, local tree scan
@@ -382,6 +385,8 @@ s3duck/
 | `VersionsDialog` | ui/dialogs/versions.py | Per-object version manager (list / download / make-current / delete); lists off-thread |
 | `IncompleteUploadsDialog` | ui/dialogs/incomplete_uploads.py | Find and abort orphaned multipart uploads still holding billed parts |
 | `TransferSettingsDialog` | ui/dialogs/transfer_settings.py | Concurrency, upload storage class / encryption / checksum, Content-Type detection and the per-listing entry limit |
+| `BucketHealthDialog` | ui/dialogs/health.py | The health check's findings, each with a way to settle it |
+| `HealthMixin` | s3/health.py | Reads a bucket's settings for the health check, telling unset from unreadable |
 | `BucketSettingsDialog` | ui/dialogs/bucket_settings.py | Lifecycle, CORS, policy, encryption, tags, acceleration, website, events and Object Lock, read in one background pass |
 | `PaneCompareDialog` | ui/dialogs/compare.py | What differs between the two panes, and a copy either way |
 | `VersionDiffDialog` | ui/dialogs/versions.py | Coloured unified diff between two versions of one object |
@@ -665,6 +670,7 @@ window actually did:
 | `test_archive.py` | A ZIP larger than what is read of it: listed, one file previewed, a folder extracted, and refused once replaced |
 | `test_table_preview.py` | A CSV larger than the preview limit as a table, and an edit saved from it |
 | `test_media_preview.py` | The player opening a real object through its presigned link |
+| `test_bucket_health.py` | The health check of a real bucket before and after versioning is turned on and a public policy is written |
 | `test_bucket_access.py` | The Access, Logging and Replication tabs rendered from the server's answers, and a policy template the service accepts |
 | `test_trash_and_watch.py` | Delete-to-trash, restore and empty trash; a download watch filling a folder, and refusing a pass that would empty it |
 | `test_cli.py` | `s3duck-cli` through its own connection path: sync up and down, `--delete`, `--checksum`, `cp`, `mv`, `rm`, `du`, `presign`, wildcards, s3-to-s3, `ls`, exit codes |

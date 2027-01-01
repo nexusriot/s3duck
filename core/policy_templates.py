@@ -134,13 +134,46 @@ def merge_statements(policy_text, statements) -> str:
     return json.dumps(policy, indent=2)
 
 
+def _items(value) -> list:
+    return list(value) if isinstance(value, (list, tuple)) else [value]
+
+
+def _names_everyone(statement) -> bool:
+    """Whether an Allow *statement* is for anyone who asks."""
+    if statement.get("Effect") != "Allow":
+        return False
+    if "NotPrincipal" in statement:
+        return True     # everyone except those it names
+    principal = statement.get("Principal")
+    if isinstance(principal, dict):
+        principal = principal.get("AWS")
+    return "*" in _items(principal)
+
+
 def grants_public_access(statements) -> bool:
     """Whether any Allow statement names ``"*"`` as its principal."""
-    for statement in statements or []:
-        if statement.get("Effect") != "Allow":
+    return any(_names_everyone(statement) for statement in statements or [])
+
+
+def public_statements(policy_text) -> list:
+    """``[(what it allows, has conditions), ...]`` for each statement of a
+    policy that is for everyone."""
+    try:
+        found = (json.loads(policy_text or "{}") or {}).get("Statement") or []
+    except (ValueError, AttributeError):
+        return []
+    out = []
+    for statement in [found] if isinstance(found, dict) else found:
+        if not isinstance(statement, dict) or not _names_everyone(statement):
             continue
-        principal = statement.get("Principal")
-        if principal == "*" or (isinstance(principal, dict)
-                                and principal.get("AWS") == "*"):
-            return True
-    return False
+        actions = ", ".join(map(str, _items(
+            statement.get("Action") or statement.get("NotAction"))))
+        if not statement.get("Action"):
+            actions = f"everything except {actions}"
+        where = _items(statement.get("Resource")
+                       or statement.get("NotResource"))
+        out.append((f"{actions} on "
+                    f"{'' if statement.get('Resource') else 'all but '}"
+                    f"{', '.join(map(str, where))}",
+                    bool(statement.get("Condition"))))
+    return out

@@ -77,6 +77,7 @@ from ui.constants import (
 )
 from ui.dialogs.bookmarks import BookmarksDialog
 from ui.dialogs.bucket_settings import BucketSettingsDialog
+from ui.dialogs.health import BucketHealthDialog
 from ui.dialogs.bulk import BulkRenameDialog, BulkTagsDialog
 from ui.dialogs.compare import PaneCompareDialog, SyncDialog
 from ui.dialogs.copy_move import (
@@ -994,6 +995,11 @@ class MainWindow(
         self.actBucketSettings = menu.addAction("Bucket settings…")
         self.actBucketSettings.triggered.connect(
             lambda: self.bucket_settings())
+        self.actBucketHealth = menu.addAction("Bucket health check…")
+        self.actBucketHealth.setToolTip(
+            "Public access, encryption, versioning, abandoned uploads and "
+            "lifecycle rules in one report")
+        self.actBucketHealth.triggered.connect(lambda: self.bucket_health())
         self.actSseC = menu.addAction("Customer encryption key (SSE-C)…")
         self.actSseC.triggered.connect(lambda: self.sse_c_key_ui())
         self.actVault = menu.addAction("Encrypted vault…")
@@ -3491,12 +3497,35 @@ class MainWindow(
         box.exec()
 
 
-    def bucket_settings(self):
-        """Lifecycle, CORS, policy and Object Lock for the current bucket."""
+    def bucket_health(self):
+        """Report on the open bucket, or the one selected in the list."""
+        bucket, _prefix = self._usage_target_from_selection()
+        if not bucket:
+            self.statusBar().showMessage("Select a bucket first", 2000)
+            return
+
+        def _fix(kind, tab):
+            if kind == "settings":
+                self.bucket_settings(tab)
+            elif kind == "versioning":
+                self.bucket_versioning_ui()
+            else:
+                self.show_incomplete_uploads(prefix="")
+
+        BucketHealthDialog(
+            self, self.data_model.clone_for_worker(), bucket,
+            None if self.in_bucket_list_mode() else _fix).exec()
+
+    def bucket_settings(self, tab=""):
+        """Lifecycle, CORS, policy and Object Lock for the current bucket,
+        opened at *tab*."""
         if self.in_bucket_list_mode() or not self.data_model.bucket:
             self.statusBar().showMessage("Enter a bucket first", 2000)
             return
-        BucketSettingsDialog(self, self, self.data_model).exec()
+        dlg = BucketSettingsDialog(self, self, self.data_model)
+        if tab:
+            dlg.show_tab(tab)
+        dlg.exec()
 
     def toggle_legal_hold(self, key: str):
         """Place or clear a legal hold on one object."""
@@ -3983,14 +4012,16 @@ class MainWindow(
         )
         return entry
 
-    def show_incomplete_uploads(self):
-        """List and abort in-flight multipart uploads for the current bucket."""
+    def show_incomplete_uploads(self, prefix=None):
+        """List and abort in-flight multipart uploads for the current bucket,
+        under *prefix* or the open folder."""
         if self.in_bucket_list_mode() or not self.data_model.bucket:
             self.statusBar().showMessage("Open a bucket first", 2000)
             return
         IncompleteUploadsDialog(
-            self, self, self.data_model, self.data_model.current_folder or ""
-        ).exec()
+            self, self, self.data_model,
+            (self.data_model.current_folder or "") if prefix is None
+            else prefix).exec()
 
     def rename_selected(self, index=None):
         """

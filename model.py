@@ -30,6 +30,7 @@ from s3.copy import CopyMixin
 from s3.credentials import RenewalMixin
 from s3.delete import DeleteMixin
 from s3.download import DownloadMixin
+from s3.health import HealthMixin
 from s3.insights import InsightsMixin
 from s3.listing import ListingMixin
 from s3.locations import LocationMixin
@@ -70,6 +71,7 @@ class Model(
     VaultMixin,
     BulkEditMixin,
     ArchiveMixin,
+    HealthMixin,
 ):
     # Parallel multipart threads per transfer; user-tunable at runtime via
     # set_transfer_concurrency ("Transfer settings…" in the UI).
