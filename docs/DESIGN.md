@@ -85,6 +85,7 @@ The full feature list, with the details and the reasons behind them.
 - **Bulk rename** (`Shift+F2`) — rename a whole selection by find-and-replace (optionally regex, with backreferences) or a `{name}/{ext}/{n}` numbering template, with a live preview and duplicate/invalid-name checks. A plan in which a new name is another selected item's current name (renumbering 1,2,3 to 2,3,4, or a swap) is refused: a rename is copy-then-delete, so it would overwrite objects before moving them — rename via temporary names instead
 - **Create folder** — creates an S3 prefix placeholder
 - **Preview / open** — double-click a file to preview images, text, **PDFs** and syntax-highlighted code in-app, with a **hex dump** for binaries; anything can still be opened with the OS default application
+- **Table preview** — a CSV, TSV or JSON Lines object opens as a table: click a column to sort (again to reverse, a third time for the file's own order), type under it to filter, `Ctrl+C` copies the selected cells. A filter is text to look for, or `>10`, `<=2026-01-31`, `=exact`, `!=this`, and `=` alone for empty; filters on several columns all have to match. Numbers sort by value, a CSV's separator (comma, semicolon, tab or bar) is recognised, and every cell is shown as it is written in the file, so an ID keeps its leading zeros. Like the text preview it reads the first 1 MB; for a larger object it says so, leaves out the record that was cut, and sorting and filters cover only the rows read — S3 Select queries the whole object. "Show as text" switches to the raw text, and editing happens there (`core/table.py`, `ui/widgets/data_table.py`)
 - **Audio and video preview** — common audio and video formats play in the preview with play/pause and a seek bar. The player streams from a presigned link instead of downloading first, so only what is watched is transferred and seeking is a ranged GET (needs QtMultimedia; `python3-pyqt6.qtmultimedia` on Debian)
 - **S3 Select** ("Query with S3 Select…" on a CSV, TSV or JSON object, or the preview's Query button) — run SQL where the object is stored and get back only the matching rows, capped at 1 MiB; a backend without S3 Select says so
 - **Edit in an external app** ("Edit in external app" on a file) — the object is downloaded and opened in its default application, and every save there is uploaded automatically with an `If-Match` on the ETag it was opened at. A save refused because someone else changed the object offers Overwrite, Save as a copy (beside it, named `… (conflict <time>)`) or Not now; changes not yet sent when the window closes or the profile switches are offered for upload first. Watching ends from the Tools menu (Tools → Stop external edits). Objects up to 100 MiB; a read-only profile opens a local copy only
@@ -188,6 +189,7 @@ s3duck/
 │   ├── transfer_jobs.py Drag/paste → transfer rows
 │   ├── treemap.py       Squarified treemap layout and prefix tree
 │   ├── formatting.py    Number and byte rendering
+│   ├── table.py         CSV, TSV and JSON Lines as a table: parse, sort, filter
 │   ├── entries.py       Item, FSObjectType, PrefixDownloadPlan
 │   ├── profile.py       ProfileSettings — one connection, by name not position
 │   ├── queue_state.py   The transfer queue as JSON: what survives a restart
@@ -261,7 +263,8 @@ s3duck/
 │   │                    version_browser, filtered_transfers, access_logs,
 │   │                    vault, cdn, sync_jobs
 │   ├── widgets/         Listing view, charts, breadcrumb, second pane, queue
-│   │                    panel, profile picker, highlighters, click guard
+│   │                    panel, profile picker, highlighters, click guard,
+│   │                    data table
 │   └── dialogs/         Dialogs grouped by area (35 modules, 65 dialogs)
 ├── diagnostics.py       Qt plugin / icon / library report (Tools → Diagnostics)
 ├── utils.py             Shared helpers — Crypto and CredentialStore, Qt thread
@@ -390,6 +393,7 @@ s3duck/
 | `BulkTagsDialog` | ui/dialogs/bulk.py | Add / replace / remove tags across a selection |
 | `BookmarksDialog` | ui/dialogs/bookmarks.py | Rename / remove saved locations |
 | `DuplicateFinderDialog` | ui/dialogs/duplicates.py | Size+ETag duplicate scan with guarded deletion |
+| `DataTable` | ui/widgets/data_table.py | A read-only table with a filter box under each column header, used by the preview |
 | `CodeHighlighter` | ui/widgets/highlighters.py | Language-agnostic syntax highlighting in previews |
 | `BulkRenameDialog` | ui/dialogs/bulk.py | Find-replace / template rename with live preview |
 | `SyncDialog` | ui/dialogs/compare.py | Local↔remote comparison, dry-run plan, queued execution |
@@ -647,6 +651,7 @@ window actually did:
 | `test_queue_outcomes.py` | How a job *ends*: done, cancelled or failed, and whether the user is told — the dialog as much as the row; and a read-only window refusing uploads and deletes while reads and downloads still work |
 | `test_queue_pause.py` | A paused ranged download finishing from its partial file, a paused batch not rewriting the objects it had finished, and a paused job written down, offered after a restart, restored still paused and completed |
 | `test_dual_pane.py` | The second pane on another profile's bucket — a copy across, a move back that removes the original — and an upload from the local half after a rename |
+| `test_table_preview.py` | A CSV larger than the preview limit as a table, and an edit saved from it |
 | `test_media_preview.py` | The player opening a real object through its presigned link |
 | `test_bucket_access.py` | The Access, Logging and Replication tabs rendered from the server's answers, and a policy template the service accepts |
 | `test_trash_and_watch.py` | Delete-to-trash, restore and empty trash; a download watch filling a folder, and refusing a pass that would empty it |

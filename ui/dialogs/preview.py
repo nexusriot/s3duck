@@ -6,14 +6,16 @@ import threading
 from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, QThread, QUrl, Qt
 from PyQt6.QtGui import QDesktopServices, QFontDatabase, QPixmap
 from PyQt6.QtWidgets import (
-    QDialog, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit,
+    QCheckBox, QDialog, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit,
     QProgressDialog, QPushButton, QScrollArea, QSlider, QStackedWidget,
     QVBoxLayout, QWidget,
 )
 from core.formatting import hex_dump
-from core.naming import format_media_time, media_kind
+from core.naming import _human_bytes, format_media_time, media_kind
+from core.table import JSONL, parse_table, table_format
 from model import Model as DataModel
 from ui.dialogs.reports import SelectDialog, select_format
+from ui.widgets.data_table import DataTable
 from ui.widgets.highlighters import CodeHighlighter
 from ui.widgets.thumbnails import decode_raster
 from utils import (
@@ -149,6 +151,11 @@ class PreviewDialog(DialogDismissMixin, QDialog):
             self._stack.addWidget(self._pdf_view)   # index 4
         if QMediaPlayer is not None:
             self._media_page = self._stack.addWidget(self._build_media_page())
+        self._table = DataTable()
+        self._table_page = self._stack.addWidget(self._table)
+        # (text, format, truncated, note) of what the table is made from.
+        self._table_source = None
+        self._table_kind = ""
 
         self._open_btn = QPushButton("Open with default app")
         self._open_btn.clicked.connect(self._open_external)
@@ -167,8 +174,18 @@ class PreviewDialog(DialogDismissMixin, QDialog):
             lambda: SelectDialog(self, self._model, self._key).exec())
         self._select_btn.setVisible(bool(select_format(key)))
 
+        self._view_btn = QPushButton("Show as text")
+        self._view_btn.clicked.connect(self._toggle_table)
+        self._view_btn.hide()
+        self._header_box = QCheckBox("First row is a header")
+        self._header_box.setChecked(True)
+        self._header_box.toggled.connect(lambda _on: self._show_table())
+        self._header_box.hide()
+
         btns = QHBoxLayout()
         btns.addWidget(self._open_btn)
+        btns.addWidget(self._view_btn)
+        btns.addWidget(self._header_box)
         btns.addWidget(self._select_btn)
         btns.addWidget(self._edit_btn)
         btns.addWidget(self._save_btn)
@@ -180,6 +197,53 @@ class PreviewDialog(DialogDismissMixin, QDialog):
         lay.addLayout(btns)
 
         self._start_load()
+
+    def _offer_table(self, text, truncated=False, size=None):
+        """Show *text* as a table if there is one in it; else it stays text."""
+        self._table_source = None
+        self._text.setToolTip("")
+        if self._table_kind:
+            note = ""
+            if truncated:
+                note = (f"Only the first {_human_bytes(self.TEXT_LIMIT)}"
+                        + (f" of {_human_bytes(size)}" if size else "")
+                        + " was read; sorting and filters cover these rows, "
+                        "not the whole object.")
+            self._table_source = (text, self._table_kind, truncated, note)
+            self._show_table()
+        self._update_view_controls()
+
+    def _show_table(self):
+        if self._table_source is None:
+            return
+        text, kind, truncated, note = self._table_source
+        try:
+            table = parse_table(text, kind, truncated=truncated,
+                                header=self._header_box.isChecked())
+        except ValueError as exc:
+            self._table_source = None
+            self._stack.setCurrentIndex(2)
+            self._text.setToolTip(f"Not shown as a table: {exc}")
+        else:
+            self._table.show_table(table, note)
+            self._stack.setCurrentIndex(self._table_page)
+        self._update_view_controls()
+
+    def _toggle_table(self):
+        if self._stack.currentIndex() == self._table_page:
+            self._stack.setCurrentIndex(2)
+        else:
+            # The filters and the sorting are still as they were left.
+            self._stack.setCurrentIndex(self._table_page)
+        self._update_view_controls()
+
+    def _update_view_controls(self):
+        in_table = self._stack.currentIndex() == self._table_page
+        offered = self._table_source is not None and not self._editing
+        self._view_btn.setVisible(offered)
+        self._view_btn.setText("Show as text" if in_table else "Show as table")
+        self._header_box.setVisible(
+            offered and in_table and self._table_source[1] != JSONL)
 
     def _ext(self):
         return os.path.splitext(self._key)[1].lower()
@@ -362,6 +426,8 @@ class PreviewDialog(DialogDismissMixin, QDialog):
 
     def _on_loaded(self, result, exc):
         self._stop_load_thread()
+        self._table_source = None
+        self._update_view_controls()
         if exc is not None:
             self._status.setText(f"Could not load preview:\n{exc}")
             self._stack.setCurrentIndex(0)
@@ -417,7 +483,7 @@ class PreviewDialog(DialogDismissMixin, QDialog):
             self._stack.setCurrentIndex(3)
             return
 
-        text = data.decode("utf-8", errors="replace")
+        text = body = data.decode("utf-8", errors="replace")
         if truncated:
             text += "\n\n… (preview truncated)"
         self._text.setPlainText(text)
@@ -452,6 +518,8 @@ class PreviewDialog(DialogDismissMixin, QDialog):
                 "the file. Use \"Open with default app\" instead.")
         else:
             self._edit_btn.setToolTip("")
+        self._table_kind = table_format(self._key, ctype)
+        self._offer_table(body, truncated, result.get("size"))
 
     def _toggle_edit(self):
         if not self._editable:
@@ -461,6 +529,8 @@ class PreviewDialog(DialogDismissMixin, QDialog):
         self._edit_btn.setText("Cancel edit" if self._editing else "Edit")
         self._save_btn.setVisible(self._editing)
         if self._editing:
+            self._stack.setCurrentIndex(2)
+            self._update_view_controls()
             self._text.setFocus(Qt.FocusReason.OtherFocusReason)
         else:
             # Cancelling reloads rather than keeping the edited buffer around
@@ -517,6 +587,8 @@ class PreviewDialog(DialogDismissMixin, QDialog):
         self._text.setReadOnly(True)
         self._edit_btn.setText("Edit")
         self._save_btn.hide()
+        # Back to the table, if it was one, made from what was just written.
+        self._offer_table(self._text.toPlainText())
         if getattr(self._mw, "statusBar", None) is not None:
             self._mw.statusBar().showMessage("Saved", 3000)
 

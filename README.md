@@ -23,8 +23,9 @@ MinIO, Ceph, and others). Linux, macOS and Windows.
   (Run next), survives a restart, retries failures, keeps a history
 - **Sync** — one-way or two-way with a local folder, to another profile, or
   a watched folder on an interval; always previewed as a plan first
-- **Objects** — preview (images, text, PDF, audio/video), edit in place or in
-  an external app, metadata, tags, storage class, Glacier restore, versions,
+- **Objects** — preview (images, text, PDF, audio/video, and CSV, TSV or JSON
+  Lines as a table you can sort and filter), edit in place or in an external
+  app, metadata, tags, storage class, Glacier restore, versions,
   point-in-time restore, Object Lock, ACLs, SSE-C, presigned links and
   upload forms, bulk edits of metadata, ACL, legal hold and retention, a
   browser for old versions and deleted objects

@@ -524,6 +524,7 @@ class ReadOnlyDialogsKeepTheCacheTests(_WindowCase):
         with patch("ui.dialogs.preview.QMessageBox"):
             PreviewDialog._on_saved(dlg, None, RuntimeError("denied"))
         self.assertFalse(dlg.saved)
+        dlg._offer_table = lambda _text: None
         PreviewDialog._on_saved(dlg, '"etag"', None)
         self.assertTrue(dlg.saved)
 
