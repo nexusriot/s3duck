@@ -13,6 +13,9 @@ part size, storage class, encryption, upload rules, bandwidth limit,
 download verification), so a file sent from cron lands the way the same
 file dragged into the window would.
 
+With --json every command writes JSON Lines to stdout: one object per line,
+each with a "type", so a script can read a long run as it happens.
+
 Exit status: 0 when everything asked for was done, 1 when an operation
 failed, 2 for a usage error.
 """
@@ -21,20 +24,27 @@ import argparse
 import fnmatch
 import getpass
 import glob
+import json
 import os
 import posixpath
 import re
 import sys
 import threading
 import time
+from datetime import datetime, timezone
 
+import botocore.exceptions
 from PyQt6.QtCore import QSettings
 
 from core.bucket_names import may_be_same_bucket, split_location
 from core.credentials import code_problem
-from core.integrity import file_matches_etag
+from core.integrity import file_matches_etag, normalize_etag
 from core.locations import parse_s3_location
-from core.naming import _human_bytes
+from core.manifest import compare_manifest, parse_manifest
+from core.naming import _human_bytes, as_epoch
+from core.objects import (
+    NEVER_ARCHIVED_CLASSES, parse_restore_status, restore_refusal_is_a_skip,
+)
 from core.parts import upload_part_size
 from core.sync_plan import (
     LOCAL_DELETE_FLOOR, LOCAL_DELETE_RATIO,
@@ -75,7 +85,7 @@ locations:
                          against local files first. A quoted local wildcard
                          ('logs/*.gz') is expanded here too.
 
-filters (cp, mv, rm, sync, du):
+filters (cp, mv, rm, sync, du, verify, restore):
   --exclude and --include take a glob matched against the path below the
   source (*.tmp at any depth, cache/ for a whole folder). Everything is
   included to start with and the LAST rule that matches a file decides, so
@@ -84,6 +94,11 @@ filters (cp, mv, rm, sync, du):
 
 Both sides of cp, mv and sync may be s3:// locations of the same profile;
 the copy is then made by the service and no bytes pass through here.
+
+--json prints one JSON object per line. "type" says what it is: bucket,
+prefix, object, profile, usage, link; result for each thing done (with a
+"status"), then one summary; error when the run stopped. With -q the
+results that are "ok" or "skipped" are left out.
 
 exit status: 0 done, 1 an operation failed, 2 usage error
 """
@@ -140,6 +155,33 @@ def parse_expires(text) -> int:
     return seconds
 
 
+def iso_time(value):
+    """*value* as 2026-01-31T12:00:00Z, or None when there is no time."""
+    epoch = as_epoch(value)
+    if not epoch:
+        return None
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ")
+
+
+def is_missing(exc) -> bool:
+    """Whether the service said there is no such object."""
+    if not isinstance(exc, botocore.exceptions.ClientError):
+        return False
+    return str((exc.response.get("Error") or {}).get("Code")) in (
+        "404", "NoSuchKey", "NotFound")
+
+
+def positive_int(text) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        value = 0
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a positive number")
+    return value
+
+
 class _FilterAction(argparse.Action):
     """--include and --exclude into ONE list: their order is the meaning."""
 
@@ -162,8 +204,8 @@ def _add_filters(command):
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="s3duck-cli",
-        description="List, copy, move, sync, delete and measure S3 objects "
-                    "with S3 Duck's profiles and transfer settings.",
+        description="List, copy, move, sync, delete, measure, read and check "
+                    "S3 objects with S3 Duck's profiles and transfer settings.",
         epilog=_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter)
     who = parser.add_argument_group("connection")
@@ -181,6 +223,8 @@ def build_parser() -> argparse.ArgumentParser:
     who.add_argument("--no-verify-ssl", action="store_true")
     parser.add_argument("-q", "--quiet", action="store_true",
                         help="print only errors")
+    json_help = "print JSON Lines: one object per line"
+    parser.add_argument("--json", action="store_true", help=json_help)
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("profiles", help="list the saved profiles")
@@ -274,6 +318,65 @@ def build_parser() -> argparse.ArgumentParser:
                            "ETag cannot be reproduced (SSE-KMS, a multipart "
                            "upload of unknown part size) is transferred")
     _add_filters(sync)
+
+    cat = sub.add_parser(
+        "cat", help="write objects to standard output",
+        description="Write the bytes of one or more objects to standard "
+                    "output, unchanged.")
+    cat.add_argument("location", nargs="+", help="s3://bucket/key")
+
+    stat = sub.add_parser(
+        "stat", help="show an object's size, headers, metadata and state",
+        description="Show what the service says about one or more objects, "
+                    "including whether an archived one has been restored.")
+    stat.add_argument("location", nargs="+", help="s3://bucket/key")
+
+    verify = sub.add_parser(
+        "verify", help="check copies by content, or a prefix by manifest",
+        usage="s3duck-cli verify [options] SOURCE DESTINATION\n"
+              "       s3duck-cli verify [options] --manifest FILE "
+              "[s3://bucket/prefix/]",
+        description="Check that DESTINATION holds everything in SOURCE with "
+                    "the same content. One side is local, the other s3://; "
+                    "nothing is downloaded. With --manifest, check a prefix "
+                    "against a manifest exported by the app instead. Fails "
+                    "when something is missing or differs.")
+    verify.add_argument("location", nargs="*",
+                        help="a file and an object, or a folder and a prefix")
+    verify.add_argument("--manifest", metavar="FILE",
+                        help="compare with this manifest (Tools > Export "
+                             "manifest); the location defaults to the one "
+                             "it was taken from")
+    verify.add_argument("--strict", action="store_true",
+                        help="also fail on extra files, and on objects whose "
+                             "digest cannot be compared")
+    _add_filters(verify)
+
+    restore = sub.add_parser(
+        "restore", help="make archived (Glacier) objects readable",
+        description="Ask for a temporary readable copy of archived objects "
+                    "(GLACIER, DEEP_ARCHIVE). The service charges for this "
+                    "and takes minutes to days; `stat` shows when it is "
+                    "done. Objects that are not archived are skipped.")
+    restore.add_argument("location", nargs="+",
+                         help="s3://bucket/key, a prefix with -r, or a "
+                              "wildcard")
+    restore.add_argument("-r", "--recursive", action="store_true")
+    restore.add_argument("--days", type=positive_int, default=7,
+                         help="how long the copy stays (default 7)")
+    restore.add_argument("--tier", default="Standard",
+                         choices=("Standard", "Bulk", "Expedited"),
+                         help="retrieval speed and price (default Standard)")
+    restore.add_argument("--dry-run", action="store_true",
+                         help="print what would be restored and ask nothing")
+    _add_filters(restore)
+
+    for name, command in sub.choices.items():
+        if name != "cat":
+            # Here too, since that is where one types it; without a default,
+            # which would overwrite a --json given before the command.
+            command.add_argument("--json", action="store_true",
+                                 default=argparse.SUPPRESS, help=json_help)
     return parser
 
 
@@ -448,9 +551,31 @@ class Cli:
         self._print_lock = threading.Lock()
         # {bucket: [core.cdn.changed_keys row, ...]} of what was written.
         self._changes = {}
+        self.json = bool(getattr(args, "json", False))
+
+    def emit(self, type_, **fields):
+        """One JSON line. ASCII, so no locale can fail to print a key."""
+        line = json.dumps({"type": type_, **fields})
+        with self._print_lock:
+            print(line, file=self.out, flush=True)
+
+    def result(self, action, status, error="", **where):
+        """One thing done, planned or failed, for --json; text output has
+        its own lines for these."""
+        if not self.json or (self.args.quiet and status in ("ok", "skipped")):
+            return
+        if error:
+            where["error"] = str(error)
+        self.emit("result", action=action, status=status, **where)
+
+    def summary(self, total, failed=0, **counts):
+        if self.json:
+            self.emit("summary", total=total, failed=failed,
+                      dry_run=bool(getattr(self.args, "dry_run", False)),
+                      **counts)
 
     def say(self, text):
-        if not self.args.quiet:
+        if not self.args.quiet and not self.json:
             with self._print_lock:
                 print(text, file=self.out)
 
@@ -519,6 +644,12 @@ class Cli:
             flags = []
             if str(raw.get("read_only")).lower() == "true":
                 flags.append("read-only")
+            if self.json:
+                self.emit("profile", name=raw.get("name"),
+                          endpoint=raw.get("url") or "",
+                          region=raw.get("region") or "",
+                          read_only=bool(flags))
+                continue
             print(f"{raw.get('name')}\t{raw.get('url')}\t{raw.get('region')}"
                   + (f"\t[{', '.join(flags)}]" if flags else ""), file=self.out)
         return EXIT_OK
@@ -526,19 +657,45 @@ class Cli:
     def cmd_ls(self):
         if not self.args.location:
             for item in self.model().list_buckets():
-                print(item.name, file=self.out)
+                if self.json:
+                    self.emit("bucket", name=item.name)
+                else:
+                    print(item.name, file=self.out)
             return EXIT_OK
         bucket, prefix = remote(self.args.location)
         model = self.model(bucket)
+        if self.args.recursive and self.json:
+            # As the pages arrive, and with the class and ETag list_tree
+            # leaves out.
+            for key, size, storage, etag, modified in model.scan_prefix(prefix):
+                if key and key != prefix and not key.endswith("/"):
+                    self._emit_listed(bucket, key, size, modified, storage,
+                                      etag)
+            return EXIT_OK
         if self.args.recursive:
             for rel, (size, _mtime) in sorted(model.list_tree(prefix).items()):
                 print(f"{size:>14}  {prefix}{rel}", file=self.out)
             return EXIT_OK
         for item in model.list(prefix):
+            if self.json:
+                if item.type_ == FSObjectType.FOLDER:
+                    self.emit("prefix", bucket=bucket,
+                              key=f"{prefix}{item.name}/")
+                else:
+                    self._emit_listed(bucket, prefix + item.name, item.size,
+                                      item.modified, item.storage_class,
+                                      item.etag)
+                continue
             kind = "PRE" if item.type_ == FSObjectType.FOLDER else str(item.size)
             print(f"{kind:>14}  {prefix}{item.name}"
                   + ("/" if kind == "PRE" else ""), file=self.out)
         return EXIT_OK
+
+    def _emit_listed(self, bucket, key, size, modified, storage, etag):
+        self.emit("object", bucket=bucket, key=key, size=int(size or 0),
+                  modified=iso_time(modified),
+                  storage_class=storage or "STANDARD",
+                  etag=normalize_etag(etag))
 
     def _remote_tree(self, text, recursive=True):
         """
@@ -695,6 +852,9 @@ class Cli:
                     path, folder_path = safe_local_path(dst, rel), dst
                     if not path:
                         self.warn(f"skipped (escapes {dst}): {rel}\n")
+                        self.result("move" if move else "download", "failed",
+                                    f"escapes {dst}",
+                                    source=f"s3://{bucket}/{key}")
                         failed += 1
                         continue
                 elif os.path.isdir(dst):
@@ -723,11 +883,17 @@ class Cli:
         verb = "move" if move else None
         if self.args.dry_run:
             for op in ops:
-                print(f"{verb or op['kind']}\t{op['src']}\t{op['dst']}",
-                      file=self.out)
+                if self.json:
+                    self.result(verb or op["kind"], "planned",
+                                source=op["src"], destination=op["dst"])
+                else:
+                    print(f"{verb or op['kind']}\t{op['src']}\t{op['dst']}",
+                          file=self.out)
             self.say(f"dry run: {len(ops)} file(s)")
+            self.summary(len(ops) + failed, failed)
             return EXIT_FAILED if failed else EXIT_OK
         done = []
+        total = len(ops) + failed
         lock = threading.Lock()
 
         def _one(op):
@@ -740,16 +906,28 @@ class Cli:
                 with lock:
                     failed += 1
                 self.warn(f"{label} {op['src']} failed: {exc}\n")
+                self.result(label, "failed", exc, source=op["src"],
+                            destination=op["dst"])
             else:
                 with lock:
                     done.append(op)
+                if not move:
+                    self.result(label, "ok", source=op["src"],
+                                destination=op["dst"])
                 if "wrote" in op:
                     self._changed(*op["wrote"])
 
         workers = self._workers(next(iter(self._models.values()), None))
         run_parallel(ops, _one, workers)
         if move:
-            failed += self._remove_moved(done)
+            # Not "ok" before its source is gone.
+            left = self._remove_moved(done)
+            failed += len(left)
+            for op in done:
+                error = left.get(op["src"], "")
+                self.result("move", "failed" if error else "ok", error,
+                            source=op["src"], destination=op["dst"])
+        self.summary(total, failed)
         return EXIT_FAILED if failed else EXIT_OK
 
     def _copy_op(self, bucket, key, dst_bucket, dst_key, size):
@@ -777,31 +955,35 @@ class Cli:
                 model.download_file(key, path, folder_path, size=size)
         return _run
 
-    def _remove_moved(self, done) -> int:
-        """Delete the sources of the moves that succeeded; how many stayed."""
-        left = 0
+    def _remove_moved(self, done) -> dict:
+        """Delete the sources of the moves that succeeded; ``{source: why}``
+        for those that stayed."""
+        left = {}
         by_bucket = {}
         for op in done:
             if "local" in op:
                 try:
                     os.remove(op["local"])
                 except OSError as exc:
-                    left += 1
+                    left[op["src"]] = f"moved, but not removed: {exc}"
                     self.warn(f"moved, but could not remove {op['local']}: "
                               f"{exc}\n")
             else:
                 bucket, key = op["remote"]
                 by_bucket.setdefault(bucket, []).append(key)
         for bucket, keys in by_bucket.items():
-            left += self._delete_batched(
+            missed = self._delete_batched(
                 self.model(bucket), keys,
                 f"moved, but could not delete from s3://{bucket}/")
+            for key, why in missed.items():
+                left[f"s3://{bucket}/{key}"] = f"moved, but not deleted: {why}"
         return left
 
-    def _delete_batched(self, model, keys, complaint) -> int:
-        """One DeleteObjects per thousand keys; how many were NOT deleted."""
+    def _delete_batched(self, model, keys, complaint, action="") -> dict:
+        """One DeleteObjects per thousand keys; ``{key: why}`` for those NOT
+        deleted. With *action*, each key is also a --json result."""
         if not keys:
-            return 0
+            return {}
         gone = set()
 
         keys = list(keys)
@@ -813,10 +995,17 @@ class Cli:
         try:
             model.delete_keys(keys, done_cb=deleted)
         except Exception as exc:
-            missed = len(keys) - len(gone)
-            self.warn(f"{complaint} {missed} file(s): {exc}\n")
-            return missed
-        return 0
+            missed = {key: str(exc) for index, key in enumerate(keys)
+                      if index not in gone}
+            self.warn(f"{complaint} {len(missed)} file(s): {exc}\n")
+        else:
+            missed = {}
+        if action:
+            for key in keys:
+                why = missed.get(key, "")
+                self.result(action, "failed" if why else "ok", why,
+                            location=f"s3://{model.bucket}/{key}")
+        return missed
 
     def _confirm(self, question):
         if self.args.force:
@@ -872,9 +1061,15 @@ class Cli:
         total = _human_bytes(sum(size for _b, _k, size in targets))
         if self.args.dry_run or not targets:
             for bucket, key, _size in targets:
-                print(f"delete\ts3://{bucket}/{key}", file=self.out)
+                if self.json:
+                    self.result("delete", "planned",
+                                location=f"s3://{bucket}/{key}")
+                else:
+                    print(f"delete\ts3://{bucket}/{key}", file=self.out)
             self.say(f"{'dry run: ' if self.args.dry_run else ''}"
                      f"{len(targets)} object(s), {total}")
+            self.summary(len(targets),
+                         bytes=sum(size for _b, _k, size in targets))
             return EXIT_OK
         self._confirm(f"delete {len(targets)} object(s), {total}, from "
                       f"{', '.join(self.args.location)}?")
@@ -884,24 +1079,34 @@ class Cli:
             keys = [key for b, key, _s in targets if b == bucket]
             for key in keys:
                 self.say(f"delete s3://{bucket}/{key}")
-            failed += self._delete_batched(
+            failed += len(self._delete_batched(
                 model, [key for key in keys if not key.endswith("/")],
-                f"delete failed in s3://{bucket}/ for")
+                f"delete failed in s3://{bucket}/ for", "delete"))
             # delete_keys reads a trailing "/" as "everything under it";
             # a marker is one exact key, and is deleted as one.
             markers = [key for key in keys if key.endswith("/")]
             if markers:
+                why = ""
                 try:
                     model.delete_exact(markers)
                 except Exception as exc:
+                    why = str(exc)
                     failed += len(markers)
                     self.warn(f"delete failed in s3://{bucket}/ for "
                               f"{len(markers)} folder marker(s): {exc}\n")
+                for key in markers:
+                    self.result("delete", "failed" if why else "ok", why,
+                                location=f"s3://{bucket}/{key}")
         self.say(f"{len(targets) - failed} of {len(targets)} object(s) deleted")
+        self.summary(len(targets), failed)
         return EXIT_FAILED if failed else EXIT_OK
 
     def cmd_du(self):
-        def line(size, count, where):
+        def line(size, count, where, scope="total"):
+            if self.json:
+                self.emit("usage", scope=scope, location=where, bytes=size,
+                          objects=count)
+                return
             shown = str(size) if self.args.bytes else _human_bytes(size)
             print(f"{shown:>14}  {count:>9}  {where}", file=self.out)
 
@@ -934,9 +1139,15 @@ class Cli:
                 group[1] += 1
             if self.args.breakdown:
                 for name in sorted(groups):
-                    line(groups[name][0], groups[name][1],
-                         f"s3://{bucket}/{base}{name}" if name
-                         else f"s3://{bucket}/{base} (files directly here)")
+                    size, files = groups[name]
+                    where_here = f"s3://{bucket}/{base}{name}"
+                    if name:
+                        line(size, files, where_here, "folder")
+                    elif self.json:
+                        line(size, files, where_here, "direct")
+                    else:
+                        line(size, files,
+                             where_here + " (files directly here)")
             line(total, count, where)
         return EXIT_OK
 
@@ -948,8 +1159,12 @@ class Cli:
         if not key or key.endswith("/") or has_wildcard(key):
             raise CliError("presign needs one object: s3://bucket/key",
                            EXIT_USAGE)
-        print(self.model(bucket).presigned_get_url(key, self.args.expires),
-              file=self.out)
+        url = self.model(bucket).presigned_get_url(key, self.args.expires)
+        if self.json:
+            self.emit("link", location=f"s3://{bucket}/{key}", url=url,
+                      expires_in=self.args.expires)
+        else:
+            print(url, file=self.out)
         return EXIT_OK
 
     def _by_content(self, model, local, local_tree, remote_tree, upward):
@@ -995,11 +1210,12 @@ class Cli:
                                    else mtime - _STALE)
         return local_out, remote_out
 
-    def _gate(self, plan, destination, delete_action):
+    def _gate(self, plan, destination, delete_action, where):
         """
         The actions of *plan* that still have to run, or None when the run
         ends here (a dry run, or nothing to do -- both already printed).
         Raises when --delete would take more than an unattended run may.
+        *where* turns an action into the places a --json result names.
         """
         actions = [a for a in plan if a.get("action") != "skip"]
         if self.args.delete and not self.args.dry_run and not self.args.force:
@@ -1018,9 +1234,14 @@ class Cli:
                             sorted(summarize_sync_plan(plan).items()) if count)
         if self.args.dry_run or not actions:
             for action in actions:
-                print(f"{action['action']}\t{action['rel']}", file=self.out)
+                if self.json:
+                    self.result(action["action"], "planned", **where(action))
+                else:
+                    print(f"{action['action']}\t{action['rel']}",
+                          file=self.out)
             self.say(f"{'dry run: ' if self.args.dry_run else ''}"
                      f"{len(actions)} change(s); {summary}")
+            self.summary(len(actions))
             return None
         return actions
 
@@ -1055,8 +1276,22 @@ class Cli:
             *planned, direction="upload" if upward else "download",
             delete_extra=self.args.delete, exclude=self._excluded,
             content_check=content_check)
+
+        def where(action):
+            rel = action["rel"]
+            there = f"s3://{bucket}/{prefix}{rel}"
+            here = os.path.join(local, *(rel if upward
+                                         else local_form(rel)).split("/"))
+            if action["action"] == "delete_remote":
+                return {"location": there}
+            if action["action"] == "delete_local":
+                return {"location": here}
+            return {"source": here if upward else there,
+                    "destination": there if upward else here}
+
         actions = self._gate(plan, remote_tree if upward else local_tree,
-                             "delete_remote" if upward else "delete_local")
+                             "delete_remote" if upward else "delete_local",
+                             where)
         if actions is None:
             return EXIT_OK
         failed = 0
@@ -1073,6 +1308,8 @@ class Cli:
                 path = safe_local_path(local, rel)
                 if not path:
                     self.warn(f"skipped (escapes {local}): {rel}\n")
+                    self.result(kind, "failed", f"escapes {local}",
+                                **where(action))
                     failed += 1
                     continue
             else:
@@ -1080,11 +1317,11 @@ class Cli:
             if kind == "delete_remote":
                 remote_deletes.append(rel)
             else:
-                transfers.append((rel, kind, path))
+                transfers.append((rel, kind, path, where(action)))
 
         def _one(item):
             nonlocal failed
-            rel, kind, path = item
+            rel, kind, path, places = item
             try:
                 self.say(f"{kind} {rel}")
                 if kind == "upload":
@@ -1101,15 +1338,19 @@ class Cli:
                 with failed_lock:
                     failed += 1
                 self.warn(f"{kind} {rel} failed: {exc}\n")
+                self.result(kind, "failed", exc, **places)
+            else:
+                self.result(kind, "ok", **places)
 
         run_parallel(transfers, _one, self._workers(model))
         # One DeleteObjects per thousand extras, not a request each.
         for rel in remote_deletes:
             self.say(f"delete_remote {rel}")
-        failed += self._delete_batched(
+        failed += len(self._delete_batched(
             model, [prefix + rel for rel in remote_deletes],
-            "delete_remote failed for")
+            "delete_remote failed for", "delete_remote"))
         self.say(f"{len(actions) - failed} of {len(actions)} change(s) done")
+        self.summary(len(actions), failed)
         return EXIT_FAILED if failed else EXIT_OK
 
     def _sync_remote(self, src, dst):
@@ -1148,7 +1389,15 @@ class Cli:
         for action in plan:
             if action.get("action") == "upload":
                 action["action"] = "copy"
-        actions = self._gate(plan, dst_tree, "delete_remote")
+
+        def where(action):
+            there = f"s3://{dst_bucket}/{dst_prefix}{action['rel']}"
+            if action["action"] == "delete_remote":
+                return {"location": there}
+            return {"source": f"s3://{src_bucket}/{src_prefix}{action['rel']}",
+                    "destination": there}
+
+        actions = self._gate(plan, dst_tree, "delete_remote", where)
         if actions is None:
             return EXIT_OK
         failed = 0
@@ -1158,6 +1407,7 @@ class Cli:
 
         def _one(rel):
             nonlocal failed
+            places = where({"action": "copy", "rel": rel})
             try:
                 self.say(f"copy {rel}")
                 source.copy_object(src_prefix + rel, dst_prefix + rel,
@@ -1168,14 +1418,380 @@ class Cli:
                 with failed_lock:
                     failed += 1
                 self.warn(f"copy {rel} failed: {exc}\n")
+                self.result("copy", "failed", exc, **places)
+            else:
+                self.result("copy", "ok", **places)
 
         run_parallel(copies, _one, self._workers(source))
         for rel in extras:
             self.say(f"delete_remote {rel}")
-        failed += self._delete_batched(
+        failed += len(self._delete_batched(
             target, [dst_prefix + rel for rel in extras],
-            "delete_remote failed for")
+            "delete_remote failed for", "delete_remote"))
         self.say(f"{len(actions) - failed} of {len(actions)} change(s) done")
+        self.summary(len(actions), failed)
+        return EXIT_FAILED if failed else EXIT_OK
+
+    def _one_object(self, text):
+        """``(bucket, key)`` for an argument that has to name one object."""
+        command = self.args.command
+        if not is_remote(text):
+            raise CliError(f"not an s3:// location: {text}", EXIT_USAGE)
+        bucket, key = object_key(text)
+        if not key or key.endswith("/") or has_wildcard(text):
+            raise CliError(f"{command} needs single objects: s3://bucket/key",
+                           EXIT_USAGE)
+        return bucket, key
+
+    def cmd_cat(self):
+        if self.json:
+            raise CliError("cat writes the object itself; it has no --json",
+                           EXIT_USAGE)
+        # All of them read before any is written: a typo in the second
+        # argument should not leave half an answer in the pipe.
+        objects = [self._one_object(text) for text in self.args.location]
+        self.out.flush()
+        out = self.out.buffer
+        for bucket, key in objects:
+            try:
+                for block in self.model(bucket).stream_object(key):
+                    out.write(block)
+            except botocore.exceptions.ClientError as exc:
+                if is_missing(exc):
+                    raise CliError(f"no such object: s3://{bucket}/{key}"
+                                   ) from exc
+                raise
+            finally:
+                out.flush()
+        return EXIT_OK
+
+    def cmd_stat(self):
+        objects = [self._one_object(text) for text in self.args.location]
+        failed = 0
+        for index, (bucket, key) in enumerate(objects):
+            where = f"s3://{bucket}/{key}"
+            try:
+                model = self.model(bucket)
+                head = model.head_with_checksum(key)
+                facts = self._facts(model, head)
+            except Exception as exc:
+                failed += 1
+                why = "no such object" if is_missing(exc) else str(exc)
+                self.warn(f"stat {where} failed: {why}\n")
+                self.result("stat", "failed", why, location=where)
+                continue
+            if self.json:
+                self.emit("object", bucket=bucket, key=key, **facts)
+                continue
+            if index:
+                print(file=self.out)
+            print(where, file=self.out)
+            user = facts.pop("metadata")
+            rows = [(name.replace("_", "-"), value)
+                    for name, value in facts.items()
+                    if value not in (None, "")]
+            rows += [(f"x-amz-meta-{name}", value)
+                     for name, value in sorted(user.items())]
+            for name, value in rows:
+                print(f"  {name}: {value}", file=self.out)
+        return EXIT_FAILED if failed else EXIT_OK
+
+    @staticmethod
+    def _facts(model, head) -> dict:
+        """A HEAD response as `stat` reports it; "" for what is not set."""
+        meta = model.metadata_from_head(head)
+        algorithm, checksum = model.stored_checksum(head)
+        encryption = head.get("ServerSideEncryption") or ""
+        if head.get("SSECustomerAlgorithm"):
+            encryption = "SSE-C"
+        return {
+            "size": int(head.get("ContentLength") or 0),
+            "modified": iso_time(head.get("LastModified")),
+            "etag": normalize_etag(head.get("ETag")),
+            "storage_class": meta["storage_class"],
+            "content_type": meta["content_type"],
+            "content_encoding": meta["content_encoding"],
+            "content_language": meta["content_language"],
+            "content_disposition": meta["content_disposition"],
+            "cache_control": meta["cache_control"],
+            "encryption": encryption,
+            "kms_key": head.get("SSEKMSKeyId") or "",
+            "checksum_algorithm": algorithm,
+            "checksum": checksum,
+            "version_id": head.get("VersionId") or "",
+            "archive_status": head.get("ArchiveStatus") or "",
+            "restore": parse_restore_status(head.get("Restore")),
+            "lock_mode": head.get("ObjectLockMode") or "",
+            "lock_until": iso_time(head.get("ObjectLockRetainUntilDate")),
+            "legal_hold": head.get("ObjectLockLegalHoldStatus") or "",
+            "metadata": meta["metadata"],
+        }
+
+    # verify
+
+    def cmd_verify(self):
+        places = list(self.args.location)
+        if self.args.manifest:
+            if len(places) > 1:
+                raise CliError("verify --manifest takes one s3:// location",
+                               EXIT_USAGE)
+            rows = self._verify_manifest(places[0] if places else "")
+        else:
+            if len(places) != 2 or is_remote(places[0]) == is_remote(places[1]):
+                raise CliError("verify needs a SOURCE and a DESTINATION, one "
+                               "local and one s3://, or --manifest FILE",
+                               EXIT_USAGE)
+            rows = self._verify_copies(*places)
+        counts = dict.fromkeys(
+            ("ok", "mismatch", "missing", "unverified", "extra", "error"), 0)
+        for status, where, detail in rows:
+            counts[status] += 1
+            if self.json:
+                if status != "ok" or not self.args.quiet:
+                    fields = {"detail": detail} if detail else {}
+                    self.emit("result", action="verify", status=status,
+                              location=where, **fields)
+            elif status == "error":
+                self.warn(f"verify {where} failed: {detail}\n")
+            elif status != "ok":
+                # Findings are what was asked for, so -q keeps them.
+                with self._print_lock:
+                    print(f"{status}\t{where}"
+                          + (f"\t{detail}" if detail else ""), file=self.out)
+        bad = counts["mismatch"] + counts["missing"] + counts["error"]
+        if self.args.strict:
+            bad += counts["unverified"] + counts["extra"]
+        if not sum(counts.values()) - counts["extra"]:
+            # A filter or an empty folder that leaves nothing to check must
+            # not read as "the backup is fine".
+            raise CliError("nothing to verify")
+        self.say(", ".join(f"{count} {name}" for name, count in counts.items()
+                           if count))
+        self.summary(sum(counts.values()), bad, **counts)
+        return EXIT_FAILED if bad else EXIT_OK
+
+    def _verify_manifest(self, text):
+        """``(status, location, detail)`` for every key of a manifest."""
+        try:
+            # As it was written: see MainWindow.verify_manifest.
+            with open(self.args.manifest, encoding="utf-8",
+                      newline="") as handle:
+                meta, stored = parse_manifest(handle.read())
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise CliError(f"{self.args.manifest}: {exc}") from exc
+        if text:
+            if not is_remote(text) or has_wildcard(text):
+                raise CliError(f"not an s3:// prefix: {text}", EXIT_USAGE)
+            bucket, prefix = remote(text)
+        else:
+            bucket, prefix = meta.get("bucket", ""), meta.get("prefix", "")
+            if not bucket:
+                raise CliError("the manifest names no bucket; give the "
+                               "location to check", EXIT_USAGE)
+
+        def wanted(key):
+            return (key.startswith(prefix)
+                    and not self._excluded(key[len(prefix):]))
+
+        stored = {key: row for key, row in stored.items() if wanted(key)}
+        current = {key: (size, etag) for key, size, etag, _modified
+                   in self.model(bucket).list_object_digests(prefix)
+                   if wanted(key)}
+        found = compare_manifest(stored, current)
+        rows = {key: ("missing", "") for key in found["missing"]}
+        rows.update({key: ("extra", "") for key in found["added"]})
+        rows.update({key: ("mismatch", why) for key, why in found["changed"]})
+        for key in sorted(set(stored) | set(current)):
+            status, detail = rows.get(key, ("ok", ""))
+            yield status, f"s3://{bucket}/{key}", detail
+
+    def _verify_copies(self, source, destination):
+        """
+        ``(status, location, detail)`` for everything in *source*, then for
+        what only *destination* has. Local files are read and hashed; of the
+        objects only the listing and a HEAD each are asked for.
+        """
+        upward = is_remote(destination)
+        local = source if upward else destination
+        text = destination if upward else source
+        bucket, key = object_key(text)
+        if has_wildcard(text):
+            raise CliError("verify takes no wildcard; use --include",
+                           EXIT_USAGE)
+        model = self.model(bucket)
+        # (local path or "", key or "", size listed or None)
+        pairs, extras = [], []
+        if os.path.isdir(local) or (not upward and (
+                not key or key.endswith("/"))):
+            if not os.path.isdir(local):
+                raise CliError(f"no such folder: {local}")
+            prefix = key if not key or key.endswith("/") else key + "/"
+            here = {rel for rel in scan_local_tree(local, strict=True)
+                    if not self._excluded(rel)}
+            there = {rel: entry[0]
+                     for rel, entry in model.list_tree(prefix).items()
+                     if not self._excluded(rel)}
+            if upward:
+                for rel in sorted(here):
+                    pairs.append((os.path.join(local, *rel.split("/")),
+                                  prefix + rel if rel in there else "",
+                                  there.get(rel)))
+                extras = [f"s3://{bucket}/{prefix}{rel}"
+                          for rel in sorted(set(there) - here)]
+            else:
+                for rel in sorted(there):
+                    path = safe_local_path(local, rel)
+                    pairs.append((path if path and os.path.isfile(path)
+                                  else "", prefix + rel, there[rel]))
+                extras = [os.path.join(local, *rel.split("/")) for rel in
+                          sorted(here - {local_form(rel) for rel in there})]
+        else:
+            if not key or key.endswith("/"):
+                key += os.path.basename(local)
+            exists = os.path.isfile(local)
+            if upward and not exists:
+                raise CliError(f"no such file: {local}")
+            pairs.append((local if exists else "", key, None))
+
+        rows, lock = {}, threading.Lock()
+
+        def _one(item):
+            index, (path, name, size) = item
+            where = path if upward else f"s3://{bucket}/{name}"
+            if path and name:
+                try:
+                    status, detail = self._verdict(model, path, name, size)
+                except Exception as exc:
+                    status, detail = "error", str(exc)
+            else:
+                status, detail = "missing", ""
+            with lock:
+                rows[index] = (status, where, detail)
+
+        run_parallel(list(enumerate(pairs)), _one, self._workers(model))
+        yield from (rows[index] for index in range(len(pairs)))
+        for where in extras:
+            yield "extra", where, ""
+
+    def _verdict(self, model, path, key, size):
+        """``(status, detail)`` of one local file against one object."""
+        here = os.path.getsize(path)
+        if size is None or int(size) == here:
+            try:
+                head = model.head_with_checksum(key)
+            except Exception as exc:
+                if is_missing(exc):
+                    return "missing", ""
+                raise
+            size = int(head.get("ContentLength") or 0)
+        if int(size) != here:
+            return "mismatch", f"{here} bytes here, {size} in the bucket"
+        same = model.digest_verdict(path, normalize_etag(head.get("ETag")),
+                                    head=head, key=key)
+        if same is None:
+            return "unverified", "same size; its digest cannot be compared"
+        return ("ok", "") if same else ("mismatch",
+                                        "same size, different content")
+
+    # restore
+
+    def _restore_targets(self):
+        """``{(bucket, key): storage class}`` for the restore arguments."""
+        targets = {}
+        for text in self.args.location:
+            if not is_remote(text):
+                raise CliError(f"not an s3:// location: {text}", EXIT_USAGE)
+            bucket, key = object_key(text)
+            if has_wildcard(bucket):
+                raise CliError(f"a wildcard cannot name the bucket: {text}",
+                               EXIT_USAGE)
+            if has_wildcard(key):
+                base, pattern = split_wildcard(key)
+                match = wildcard_matcher(pattern)
+            elif self.args.recursive:
+                base = key if not key or key.endswith("/") else key + "/"
+                match = None
+            elif not key or key.endswith("/"):
+                raise CliError(f"{text} is a prefix; use -r", EXIT_USAGE)
+            else:
+                try:
+                    head = self.model(bucket).object_properties(key)
+                except Exception as exc:
+                    if is_missing(exc):
+                        raise CliError(f"no such object: {text} (a prefix "
+                                       "wants -r)") from exc
+                    raise
+                if not self._excluded(posixpath.basename(key)):
+                    targets[bucket, key] = (head.get("StorageClass")
+                                            or "STANDARD")
+                continue
+            found = [(row[0], row[2])
+                     for row in self.model(bucket).scan_prefix(base)
+                     if row[0] and not row[0].endswith("/")
+                     and (match is None or match(row[0][len(base):]))]
+            if not found:
+                raise CliError(f"nothing found at {text}")
+            for name, storage in found:
+                if not self._excluded(name[len(base):]):
+                    targets[bucket, name] = storage
+        return targets
+
+    def cmd_restore(self):
+        found = self._restore_targets()
+        targets = [row for row in sorted(found)
+                   if found[row] not in NEVER_ARCHIVED_CLASSES]
+        counts = {"requested": 0, "skipped": len(found) - len(targets)}
+        for bucket, key in sorted(set(found) - set(targets)):
+            self.result("restore", "skipped",
+                        f"not archived ({found[bucket, key]})",
+                        location=f"s3://{bucket}/{key}")
+        if self.args.dry_run:
+            for bucket, key in targets:
+                if self.json:
+                    self.result("restore", "planned",
+                                location=f"s3://{bucket}/{key}")
+                else:
+                    print(f"restore\ts3://{bucket}/{key}", file=self.out)
+            self.say(f"dry run: {len(targets)} to restore, "
+                     f"{counts['skipped']} not archived")
+            self.summary(len(found), **counts)
+            return EXIT_OK
+        if any(getattr(self.model(bucket), "read_only", False)
+               for bucket in {bucket for bucket, _key in targets}):
+            raise CliError("this profile is read-only")
+        failed = 0
+        lock = threading.Lock()
+
+        def _one(row):
+            nonlocal failed
+            bucket, key = row
+            where = f"s3://{bucket}/{key}"
+            try:
+                started, reason = self.model(bucket).restore_object(
+                    key, days=self.args.days, tier=self.args.tier)
+            except Exception as exc:
+                started, reason = False, str(exc)
+            if started:
+                with lock:
+                    counts["requested"] += 1
+                self.say(f"restore {where}")
+                self.result("restore", "ok", location=where)
+            elif restore_refusal_is_a_skip(reason):
+                with lock:
+                    counts["skipped"] += 1
+                self.say(f"skipped {where}: {reason}")
+                self.result("restore", "skipped", reason, location=where)
+            else:
+                with lock:
+                    failed += 1
+                self.warn(f"restore {where} failed: {reason}\n")
+                self.result("restore", "failed", reason, location=where)
+
+        workers = self._workers(next(iter(self._models.values()), None))
+        run_parallel(targets, _one, workers)
+        self.say(f"{counts['requested']} requested, {counts['skipped']} "
+                 f"skipped, {failed} failed")
+        self.summary(len(found), failed, **counts)
         return EXIT_FAILED if failed else EXIT_OK
 
 
@@ -1186,14 +1802,21 @@ def main(argv=None, out=None, err=None, model_factory=None) -> int:
     except SystemExit as exc:
         return EXIT_USAGE if exc.code else EXIT_OK
     err = err or sys.stderr
+    cli = Cli(args, out=out, err=err, model_factory=model_factory)
     try:
-        return Cli(args, out=out, err=err, model_factory=model_factory).run()
-    except CliError as exc:
-        err.write(f"s3duck-cli: {exc}\n")
-        return exc.code
-    except Exception as exc:
-        err.write(f"s3duck-cli: {exc}\n")
+        return cli.run()
+    except BrokenPipeError:
+        # `s3duck-cli cat big.log | head`: the reader has what it wanted.
+        # Python flushes stdout once more on exit and would complain then.
+        if cli.out is sys.stdout:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         return EXIT_FAILED
+    except Exception as exc:
+        code = exc.code if isinstance(exc, CliError) else EXIT_FAILED
+        err.write(f"s3duck-cli: {exc}\n")
+        if cli.json:
+            cli.emit("error", message=str(exc), exit_status=code)
+        return code
 
 
 def _entry() -> int:

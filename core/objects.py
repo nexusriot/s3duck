@@ -75,6 +75,28 @@ def merge_tags(current, add=None, remove=None, replace=False) -> list:
     return [{"Key": k, "Value": v} for k, v in merged.items()]
 
 
+# Classes an object can be read from as it is. RestoreObject on one of these
+# is refused (InvalidObjectState), so a folder restore need not ask. The list
+# names what is known NOT to need a restore rather than what does: a backend
+# with archive classes of its own keeps getting the request.
+NEVER_ARCHIVED_CLASSES = frozenset({
+    "STANDARD", "STANDARD_IA", "ONEZONE_IA", "REDUCED_REDUNDANCY",
+    "GLACIER_IR", "EXPRESS_ONEZONE",
+})
+
+
+def restore_refusal_is_a_skip(reason) -> bool:
+    """
+    Whether a refused restore means "nothing to do" rather than "failed".
+
+    Already in progress, and an object that is not archived at all --
+    which a whole-folder restore meets on every STANDARD object in it.
+    """
+    text = str(reason or "")
+    return (text.startswith("Restore is already in progress")
+            or text.startswith("InvalidObjectState"))
+
+
 def parse_restore_status(restore_header: str) -> str:
     """
     Turn the raw x-amz-restore header into a short human status.

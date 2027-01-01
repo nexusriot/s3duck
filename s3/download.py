@@ -634,13 +634,23 @@ class DownloadMixin:
     def verify_download(self, path, etag, head=None, log_fn=None,
                         key="", digests=None) -> bool:
         """
-        Check a downloaded file against the object's stored digest.
+        False when a downloaded file is not the object it came from. One that
+        nothing could be compared with passes; digest_verdict tells it apart.
+        """
+        return self.digest_verdict(path, etag, head=head, log_fn=log_fn,
+                                   key=key, digests=digests) is not False
+
+    def digest_verdict(self, path, etag, head=None, log_fn=None,
+                       key="", digests=None):
+        """
+        Check a local file against the object's stored digest: True, False,
+        or None when the two cannot be compared.
 
         Prefers an additional checksum, which — unlike an ETag — stays
         comparable for multipart objects when it is a full-object one. A
         per-part checksum or a multipart ETag is settled by asking the service
         for the object's real part boundaries; only when that is unavailable
-        too does this report "not comparable" and pass.
+        too does this report "not comparable".
 
         *digests* are ones the caller computed while it wrote the file
         (``{"MD5": hex, "<ALGORITHM>": base64}``); the file is only read
@@ -699,7 +709,7 @@ class DownloadMixin:
             if log_fn:
                 log_fn(f"checksum skipped ({encrypted_by} ETag is not an "
                        f"MD5): {path}")
-            return True
+            return None
         if not self.etag_is_md5(etag):
             verdict = self._verify_by_parts(path, key, etag, "", log_fn=log_fn,
                                             version_id=version_id)
@@ -707,7 +717,7 @@ class DownloadMixin:
                 return verdict
             if log_fn:
                 log_fn(f"checksum skipped (multipart ETag): {path}")
-            return True
+            return None
         actual = digests.get("MD5") or self.file_md5(path)
         expected = self.normalize_etag(etag)
         if actual != expected:

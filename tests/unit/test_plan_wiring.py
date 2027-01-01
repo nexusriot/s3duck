@@ -117,7 +117,8 @@ class JobMeterTests(unittest.TestCase):
         clone = model.clone_for_worker()
         clone.job_meter = RequestMeter()
         self.assertIsNot(clone.client, model.client)
-        self.assertIs(clone.client._endpoint, model.client._endpoint)
+        self.assertIs(clone.client._endpoint.http_session,
+                      model.client._endpoint.http_session)
         self.assertIs(clone.client, clone.client)
 
     def test_a_clone_of_the_job_model_still_counts(self):

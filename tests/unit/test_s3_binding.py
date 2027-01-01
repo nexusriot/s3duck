@@ -1,5 +1,6 @@
 """s3/binding.py: clients, endpoints, regions, profiles."""
 
+import botocore.httpsession
 import diagnostics
 import model as model_module
 import os
@@ -9,6 +10,7 @@ import threading
 import unittest
 from botocore.awsrequest import AWSResponse
 from botocore.compat import HTTPHeaders
+from core.request_meter import RequestMeter
 from core.endpoints import aws_endpoint_region, strip_bucket_label
 from model import (
     Model, RateLimiter, ReadOnlyError, TransferCancelled, run_parallel,
@@ -16,6 +18,7 @@ from model import (
 from tests.support import (
     FakeS3Client, PROJECT_ROOT, _StubClient, _ensure_qapp, make_model,
 )
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 from utils import load_aws_profiles
 
@@ -751,6 +754,56 @@ class RateLimiterTests(unittest.TestCase):
         self.assertEqual(seen, [60, 100])
         # everything transferred was charged against the bucket
         self.assertAlmostEqual(limiter._tokens, 900.0, places=6)
+class JobUploadCallbackTests(unittest.TestCase):
+    """REGRESSION: a job sends through a view of the client that counts its
+    requests. boto3's managed upload switches its callback on from an event
+    that view never emitted, so a job's first uploads on a connection had no
+    bandwidth limit, no progress and could not be cancelled."""
+
+    def _upload(self, size=300_000, cancel_event=None):
+        model = make_model(endpoint_url="http://s3.test", bucket="b")
+        model.job_meter = RequestMeter()
+        model.set_rate_limit(1024)
+        charged, progress = [], []
+        model.rate_limiter.consume = charged.append
+
+        def send(_session, request):
+            while request.body.read(65536):
+                pass
+            return AWSResponse(request.url, 200, HTTPHeaders(), _Raw(b""))
+
+        with tempfile.NamedTemporaryFile() as handle:
+            handle.write(b"x" * size)
+            handle.flush()
+            with patch.object(botocore.httpsession.URLLib3Session, "send",
+                              send):
+                try:
+                    model.upload_file(
+                        handle.name, "k", cancel_event=cancel_event,
+                        progress_cb=lambda _t, done, _k: progress.append(done))
+                finally:
+                    self.charged, self.progress = charged, progress
+        return model
+
+    def test_a_job_is_limited_reports_progress_and_is_counted(self):
+        model = self._upload()
+        self.assertEqual(300_000, sum(self.charged))
+        self.assertEqual(300_000, self.progress[-1])
+        self.assertEqual({"PutObject": 1}, model.job_meter.snapshot())
+
+    def test_a_job_is_cancelled_in_the_middle_of_a_file(self):
+        class Later(threading.Event):
+            """Set from the second look on: the first is before any byte."""
+            looks = 0
+
+            def is_set(self):
+                self.looks += 1
+                return self.looks > 1
+
+        with self.assertRaises(TransferCancelled):
+            self._upload(cancel_event=Later())
+
+
 class RedirectConflictTests(unittest.TestCase):
     def setUp(self):
         self.m = make_model()

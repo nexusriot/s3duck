@@ -75,6 +75,13 @@ def _metered_view(client, meter):
     view.__dict__.update(client.__dict__)
     view.meta = copy.copy(client.meta)
     view.meta.events = copy.copy(client.meta.events)
+    # The endpoint emits "request-created" and the events after it, through
+    # an emitter of its own. Left with the original's, it never reached what
+    # boto3's managed upload registers on the view to switch its callback on:
+    # a job's uploads ran with no bandwidth limit, progress or cancellation.
+    # The copy shares the connection pool.
+    view._endpoint = copy.copy(client._endpoint)
+    view._endpoint._event_emitter = view.meta.events
     return meter.attach(view)
 
 

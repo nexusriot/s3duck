@@ -15,6 +15,7 @@ from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 from core.bulk_edit import is_archived
 from core.bucket_names import may_be_same_bucket
 from core.locations import move_overlap, same_store
+from core.objects import NEVER_ARCHIVED_CLASSES, restore_refusal_is_a_skip
 from model import (
     DownloadIncomplete, ObjectExists, TransferCancelled, run_parallel,
 )
@@ -31,15 +32,6 @@ PROGRESS_MIN_BYTE_DELTA = 1 * 1024 * 1024  # also emit if at least 1MB progresse
 # do -- unless the user asked for one file at a time, which is honoured as
 # "one request at a time" too.
 BULK_EDIT_WORKERS = 8
-
-# Classes an object can be read from as it is. RestoreObject on one of these
-# is refused (InvalidObjectState), so a folder restore need not ask. The list
-# names what is known NOT to need a restore rather than what does: a backend
-# with archive classes of its own keeps getting the request.
-NEVER_ARCHIVED_CLASSES = frozenset({
-    "STANDARD", "STANDARD_IA", "ONEZONE_IA", "REDUCED_REDUNDANCY",
-    "GLACIER_IR", "EXPRESS_ONEZONE",
-})
 
 
 class ProgressThrottle:
@@ -1456,7 +1448,7 @@ class Worker(QObject):
                     with lock:
                         counts["initiated"] += 1
                     self.progress.emit(f"restore initiated: {k}")
-                elif self._restore_refusal_is_a_skip(reason):
+                elif restore_refusal_is_a_skip(reason):
                     with lock:
                         counts["skipped"] += 1
                     self.progress.emit(f"restore skipped ({reason}): {k}")
@@ -1486,15 +1478,3 @@ class Worker(QObject):
             self.error.emit(
                 f"{len(failures)} object(s) could not be restored:\n\n"
                 + "\n".join(failures[:10]))
-
-    @staticmethod
-    def _restore_refusal_is_a_skip(reason) -> bool:
-        """
-        Whether a refused restore means "nothing to do" rather than "failed".
-
-        Already in progress, and an object that is not archived at all --
-        which a whole-folder restore meets on every STANDARD object in it.
-        """
-        text = str(reason or "")
-        return (text.startswith("Restore is already in progress")
-                or text.startswith("InvalidObjectState"))

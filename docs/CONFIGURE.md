@@ -139,6 +139,11 @@ s3duck-cli --profile NAME sync s3://bucket/photos/ s3://backup/photos/ --delete
 s3duck-cli --profile NAME rm -r s3://bucket/tmp/ --dry-run
 s3duck-cli --profile NAME du --breakdown s3://bucket/photos/
 s3duck-cli --profile NAME presign s3://bucket/report.pdf --expires 12h
+s3duck-cli --profile NAME cat s3://bucket/logs/app.log.gz | zcat | tail
+s3duck-cli --profile NAME stat s3://bucket/report.pdf
+s3duck-cli --profile NAME verify ~/photos s3://bucket/photos/
+s3duck-cli --profile NAME verify --manifest photos-manifest.csv
+s3duck-cli --profile NAME restore -r s3://bucket/archive/ --days 3 --tier Bulk
 ```
 
 | Command | What it does |
@@ -151,6 +156,11 @@ s3duck-cli --profile NAME presign s3://bucket/report.pdf --expires 12h
 | `rm [-r] s3://…` | Delete objects. Asks first; with no terminal to ask on it refuses without `--force` |
 | `du [--breakdown] [--bytes] s3://…` | Size and object count under a prefix, optionally per top-level folder |
 | `presign s3://bucket/key [--expires TIME]` | Print a temporary download link (default 1h, at most 7d) |
+| `cat s3://bucket/key…` | Write objects to standard output, unchanged |
+| `stat s3://bucket/key…` | Size, headers, metadata, checksum, encryption, lock and restore state |
+| `verify SOURCE DESTINATION` | Check by content that the destination holds everything in the source: a local file or folder against `s3://`, either way round |
+| `verify --manifest FILE [s3://bucket/prefix/]` | Check a prefix against a manifest exported by the app (Tools → Export manifest…) |
+| `restore [-r] s3://… [--days N] [--tier TIER]` | Ask for a readable copy of archived (Glacier) objects; the rest are skipped |
 
 A saved profile brings the app's [Transfer settings](#transfer-settings)
 with it: files at once, connections per file, part size and multipart
@@ -164,7 +174,7 @@ files first. A quoted local wildcard (`'out/*.csv'`) is expanded by the CLI;
 an unquoted one works too, since `cp` and `mv` take several sources.
 
 **Filters.** `--exclude PATTERN` and `--include PATTERN` on `cp`, `mv`,
-`rm`, `sync` and `du` are globs matched against the path below the source
+`rm`, `sync`, `du`, `verify` and `restore` are globs matched against the path below the source
 (`*.tmp` at any depth, `cache/` for a folder). Everything starts included
 and the *last* rule that matches decides, as in aws-cli:
 `--exclude '*' --include '*.jpg'` takes only the JPEGs. With `sync
@@ -178,6 +188,39 @@ app.
 **Folder markers.** `cp` and `mv` work on files: a zero-byte `folder/` object
 is neither copied nor removed, so after `mv -r` a source that had markers
 still shows as an empty folder. `rm -r` removes it.
+
+**Verify.** Nothing is downloaded: local files are hashed and compared with
+the digest the service stores. Each finding is one line: `mismatch`,
+`missing` (not at the destination), `extra` (only there), or `unverified`
+(same size, but the object has no digest to compare, as under SSE-KMS
+without a checksum). The first two fail the run; `--strict` makes the other
+two fail it as well. A run that finds nothing to check fails. A manifest is
+compared by size and ETag from a listing.
+
+**Restore.** The service charges for a restore and takes minutes to days; the
+command only asks. Check with `--dry-run` first, and use `stat` to see when a
+copy is ready. Asking again while one is running is not an error.
+
+**JSON.** With `--json`, before or after the command, every command except
+`cat` prints JSON Lines: one object per line, each with a `type`.
+
+| `type` | From | Fields |
+|---|---|---|
+| `bucket`, `prefix`, `object` | `ls` | `name`, or `bucket` and `key`; objects also `size`, `modified`, `storage_class`, `etag` |
+| `object` | `stat` | The same, plus headers, `metadata`, `checksum`, `encryption`, `restore`, … |
+| `usage` | `du` | `scope` (`total`, `folder`, `direct`), `location`, `bytes`, `objects` |
+| `link`, `profile` | `presign`, `profiles` | `url`, `expires_in`; `name`, `endpoint`, `region`, `read_only` |
+| `result` | `cp`, `mv`, `sync`, `rm`, `verify`, `restore` | `action`, `status`, and `source` and `destination`, or `location`; `error` or `detail` |
+| `summary` | The same commands, last | `total`, `failed`, `dry_run`, and counts of the command's own |
+| `error` | Any, when the run stopped | `message`, `exit_status` |
+
+`status` is `ok`, `failed`, `planned` (`--dry-run`) or `skipped`; for
+`verify` it is `ok`, `error` or one of the findings above. Messages for
+people still go to standard error.
+
+```bash
+s3duck-cli --profile NAME --json ls -r s3://bucket/ | jq -r 'select(.size > 1e9) | .key'
+```
 
 **Bandwidth.** The limit and its schedule come from Transfer settings, and a
 run that lasts past the edge of a window follows the clock.
@@ -193,9 +236,11 @@ Without a saved profile, pass `--endpoint` (plus `--region`, `--path-style`,
 | `sync --force` | With `--delete`, allow a run that would delete a large part of the destination |
 | `sync --checksum` | Compare same-size files by content (ETag) instead of modification time. A file whose ETag cannot be reproduced — SSE-KMS or SSE-C, or a multipart upload at an unknown part size — counts as different and is transferred |
 | `--exclude` / `--include PATTERN` | Glob filters, repeatable; the last matching rule wins |
-| `cp` / `mv` / `rm --dry-run` | Print what would be done and change nothing |
+| `cp` / `mv` / `rm` / `restore --dry-run` | Print what would be done and change nothing |
 | `rm --force` | Delete without asking (needed from cron) |
-| `-q` | Print only errors |
+| `-q` | Print only errors; with `--json`, leave out results that are `ok` or `skipped` |
+| `--json` | Print JSON Lines |
+| `verify --strict` | Also fail on `extra` and `unverified` |
 | `S3DUCK_PASSPHRASE` | Passphrase for a passphrase-sealed store, for unattended runs (cron) |
 
 `s3duck-cli --help` and `s3duck-cli COMMAND --help` list every option.

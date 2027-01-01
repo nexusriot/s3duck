@@ -34,8 +34,9 @@ MinIO, Ceph, and others). Linux, macOS and Windows.
   Access, logging, usage reports with cost estimate, size explorer,
   duplicate finder, lifecycle rule preview, access logs, inventory reports, S3 Batch Operations, incomplete
   upload cleanup
-- **Command line** — `s3duck-cli` for `ls`, `cp`, `mv`, `rm`, `sync`, `du`
-  and `presign` with the same profiles and transfer settings, for cron
+- **Command line** — `s3duck-cli` for `ls`, `cp`, `mv`, `rm`, `sync`, `du`,
+  `presign`, `cat`, `stat`, `verify` and `restore` with the same profiles and
+  transfer settings, for cron; `--json` for scripts
 
 Every feature in detail: [docs/DESIGN.md](docs/DESIGN.md). Planned work:
 [ROADMAP.md](ROADMAP.md).

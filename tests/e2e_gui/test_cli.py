@@ -7,6 +7,7 @@ environment keys, the route an unattended cron job takes.
 """
 
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -94,6 +95,58 @@ class CommandLineTests(ServerCase):
         self.assertEqual(self.cli("cp", f"s3://{self.bucket}/cp/one.txt", back)[0], 0)
         with open(back, "rb") as handle:
             self.assertEqual(handle.read(), b"one")
+
+    def _json(self, *argv):
+        code, out, err = self.cli("--json", *argv)
+        return code, [json.loads(line) for line in out.splitlines()], err
+
+    def test_cat_is_byte_for_byte(self):
+        body = bytes(range(256)) * 9000
+        self.put("cat/blob", body)
+        raw = io.BytesIO()
+        out = io.TextIOWrapper(raw, encoding="ascii")
+        code = s3duck_cli.main(
+            ["--endpoint", endpoint(), "--path-style", "--region",
+             _env("S3DUCK_TEST_REGION", "us-east-1"), "cat",
+             f"s3://{self.bucket}/cat/blob"], out=out, err=io.StringIO())
+        self.assertEqual(code, 0)
+        self.assertEqual(raw.getvalue(), body)
+
+    def test_ls_and_stat_agree_in_json(self):
+        self.put("js/a.txt", b"alpha", ContentType="text/plain",
+                 Metadata={"owner": "me"})
+        code, flat, err = self._json("ls", "-r", f"s3://{self.bucket}/js/")
+        self.assertEqual(code, 0, err)
+        _code, level, _err = self._json("ls", f"s3://{self.bucket}/js/")
+        self.assertEqual(flat, level)
+        code, stat, err = self._json("stat", f"s3://{self.bucket}/js/a.txt")
+        self.assertEqual(code, 0, err)
+        for name in ("key", "size", "etag", "modified", "storage_class"):
+            self.assertEqual(flat[0][name], stat[0][name], name)
+        self.assertEqual(stat[0]["metadata"], {"owner": "me"})
+        self.assertEqual(
+            self.cli("stat", f"s3://{self.bucket}/js/none")[0], 1)
+
+    def test_verify_after_cp_with_a_multipart_object(self):
+        src = os.path.join(self.tmp.name, "ver")
+        self._tree(src, {"small.txt": b"s", "d/big.bin": b"b" * (20 << 20)})
+        there = f"s3://{self.bucket}/ver/"
+        self.assertEqual(self.cli("cp", "-r", src, there)[0], 0)
+        for pair in ((src, there), (there, src)):
+            code, rows, err = self._json("verify", *pair)
+            self.assertEqual(code, 0, (rows, err))
+            self.assertEqual(rows[-1]["total"], 2)
+            self.assertEqual(rows[-1]["mismatch"], 0)
+        self.put("ver/small.txt", b"S")
+        code, rows, _err = self._json("verify", src, there)
+        self.assertEqual((code, rows[-1]["mismatch"]), (1, 1))
+
+    def test_restore_leaves_what_is_not_archived(self):
+        self.put("res/a", b"x")
+        code, rows, err = self._json("restore", "-r",
+                                     f"s3://{self.bucket}/res/")
+        self.assertEqual(code, 0, err)
+        self.assertEqual((rows[-1]["skipped"], rows[-1]["requested"]), (1, 0))
 
     def test_a_missing_object_exits_one(self):
         code, _out, err = self.cli("cp", f"s3://{self.bucket}/nope/x.txt",
