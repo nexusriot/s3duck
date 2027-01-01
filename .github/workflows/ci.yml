@@ -127,6 +127,25 @@ jobs:
           path: dist/*.deb
           if-no-files-found: error
 
+  appimage:
+    name: AppImage
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the AppImage
+        run: make appimage
+
+      - name: Run it on the oldest and on a current distribution
+        run: make check-appimage
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: s3duck-appimage
+          path: dist/*.AppImage
+          if-no-files-found: error
+
   e2e:
     name: end-to-end (MinIO)
     runs-on: ubuntu-latest

@@ -49,8 +49,19 @@ Every feature in detail: [docs/DESIGN.md](docs/DESIGN.md). Planned work:
 
 ## Install
 
-Pre-built packages (`.deb`, `.rpm`, Windows installer, macOS `.pkg`) are on
-the [releases page](https://github.com/nexusriot/s3duck/releases/latest).
+Pre-built packages (`.deb`, `.rpm`, `.AppImage`, Windows installer, macOS
+`.pkg`) are on the
+[releases page](https://github.com/nexusriot/s3duck/releases/latest).
+
+The AppImage runs on any x86-64 Linux desktop from about 2020 on, with nothing
+to install: make it executable and start it. `--cli` makes it the command-line
+tool, and so does a link named `s3duck-cli`:
+
+```bash
+chmod +x s3duck-*-x86_64.AppImage
+./s3duck-*-x86_64.AppImage
+./s3duck-*-x86_64.AppImage --cli --help
+```
 
 From source on Debian/Ubuntu:
 

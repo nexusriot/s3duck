@@ -120,9 +120,24 @@ def job_options(job) -> list:
     return out
 
 
+def cli_program(environ, here) -> list:
+    """How a shell starts the command-line tool of this copy of the app.
+
+    An AppImage installs no ``s3duck-cli``; the file itself is the tool. Its
+    variables reach every program started from one, so they only count when
+    this code (``here``) lies inside that image.
+    """
+    image, mount = environ.get("APPIMAGE"), environ.get("APPDIR")
+    if image and mount and os.path.realpath(here).startswith(
+            os.path.join(os.path.realpath(mount), "")):
+        return [image, "--cli"]
+    return ["s3duck-cli"]
+
+
 def job_command(profile, name) -> str:
     """The shell command that runs a job."""
-    words = ["s3duck-cli", f"--profile={profile}", "run"]
+    words = cli_program(os.environ, __file__) + [
+        f"--profile={profile}", "run"]
     if name.startswith("-"):
         words.append("--")
     return " ".join(shlex.quote(word) for word in words + [name])

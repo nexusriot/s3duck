@@ -1,0 +1,20 @@
+#!/bin/sh
+# Start the window, or the command-line tool: as `X.AppImage --cli …`, or
+# through a link to the AppImage that is named s3duck-cli.
+#
+# No LD_LIBRARY_PATH and no exported PYTHON* here: the browser, and whatever a
+# profile's credential_process runs, would inherit them and load this bundle's
+# libraries instead of their own. Everything is found by relative RPATH.
+here=$(dirname "$(readlink -f "$0")")
+name=$(basename "${ARGV0:-$0}")
+# zsh takes an inherited ARGV0 as the name to give its own children.
+unset ARGV0
+
+script=s3duck.py
+case "$name" in
+  s3duck-cli*) script=s3duck_cli.py ;;
+  *) if [ "$1" = "--cli" ]; then shift; script=s3duck_cli.py; fi ;;
+esac
+
+# -E -s: not the user's PYTHONPATH, nor packages from ~/.local.
+exec "$here/usr/python/bin/python3" -E -s "$here/usr/lib/s3duck/$script" "$@"

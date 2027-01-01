@@ -1,0 +1,6 @@
+# Optional to the app and not in requirements.txt, but in the .deb's
+# Recommends: an AppImage cannot be added to afterwards. Without keyring, a
+# credential key that another install put in the OS secret store would be out
+# of reach, and with it every saved profile.
+keyring
+awscrt

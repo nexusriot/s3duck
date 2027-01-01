@@ -49,7 +49,7 @@ help:
 	@echo ""
 	@echo "  Everything"
 	@echo "    all           every artifact this host can build -> $(DIST_DIR)/"
-	@echo "                  Linux: binary, Windows .exe, debs, rpm"
+	@echo "                  Linux: binary, AppImage, Windows .exe, debs, rpm"
 	@echo "                  macOS: universal .app, .pkg and .dmg"
 	@echo ""
 	@echo "  Packaging"
@@ -59,6 +59,9 @@ help:
 	@echo "    debs          both architectures"
 	@echo "    check-deb     inspect the built .deb the way CI does"
 	@echo "    rpm           noarch .rpm, built in a Fedora container -> $(DIST_DIR)/"
+	@echo "    appimage      x86-64 .AppImage for any distribution -> $(DIST_DIR)/"
+	@echo "    check-appimage  run the built AppImage on two distributions, in Docker"
+	@echo "    appimage-lock refresh the hash-locked wheel list of the AppImage"
 	@echo "    pkg           universal (arm64+x86_64) macOS installer .pkg (run on macOS)"
 	@echo ""
 	@echo "  Binaries (PyInstaller)"
@@ -149,6 +152,27 @@ rpm:
 	bash build_rpm.sh
 	@echo ">> $(DIST_DIR)/$(APP)-$(VERSION)-1.*.noarch.rpm"
 
+# One file for any x86-64 distribution with glibc 2.31 or newer, with its own
+# Python and Qt: packaging/appimage/. Needs only Docker.
+.PHONY: appimage
+appimage:
+	bash build_appimage.sh
+	@echo ">> $(DIST_DIR)/$(APP)-$(VERSION)-x86_64.AppImage"
+
+.PHONY: check-appimage
+check-appimage:
+	bash tools/ci_check_appimage.sh
+
+# After changing requirements.txt. PyInstaller has no part in this build.
+.PHONY: appimage-lock
+appimage-lock:
+	grep -v '^pyinstaller' requirements.txt \
+		| cat - packaging/appimage/requirements-extra.txt \
+		| uv pip compile - \
+		--python-platform x86_64-manylinux_2_28 --python-version 3.12 \
+		--only-binary :all: --generate-hashes --no-header \
+		-o packaging/appimage/requirements.lock
+
 # Universal installer for /Applications. Needs a universal2 python.org Python
 # (PYTHON=...); builds in its own venv under build/, not .venv.
 .PHONY: pkg
@@ -231,7 +255,7 @@ all:
 	$(MAKE) dmg
 	@$(MAKE) --no-print-directory all-report
 else
-all: bin win debs rpm
+all: bin appimage win debs rpm
 	@$(MAKE) --no-print-directory all-report
 	@echo "  (macOS .app/.pkg/.dmg: run 'make all' on a Mac)"
 endif
@@ -240,7 +264,7 @@ endif
 all-report:
 	@echo ""
 	@echo "built for $(shell uname -s) in $(DIST_DIR)/:"
-	@cd $(DIST_DIR) && ls -1d $(APP) $(APP).exe $(APP).app *.pkg *.dmg *.deb *.rpm \
+	@cd $(DIST_DIR) && ls -1d $(APP) $(APP).exe $(APP).app *.pkg *.dmg *.deb *.rpm *.AppImage \
 		2>/dev/null | sed 's/^/  /'
 
 # ---- development -----------------------------------------------------------

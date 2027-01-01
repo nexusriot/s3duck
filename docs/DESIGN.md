@@ -289,13 +289,14 @@ s3duck/
 │   ├── e2e/             Model end-to-end suite + its MinIO compose harness
 │   └── e2e_gui/         GUI end-to-end suite: the real window, headless
 ├── tools/               CI helpers, the icon report, the shared .deb/.rpm payload
-├── packaging/           Pinned Docker builds: windows/ (.exe via Wine, installer), rpm/
+├── packaging/           Pinned Docker builds: windows/ (.exe via Wine, installer), rpm/, appimage/
 │
 ├── Makefile             Front door: make test / e2e / all / deb / rpm / win / clean
 ├── requirements.txt     Python dependencies
 ├── run_e2e.sh           End-to-end suites against a throwaway MinIO
 ├── build_deb.sh         Build .deb package
 ├── build_rpm.sh         Build .rpm package (Docker)
+├── build_appimage.sh    Build .AppImage, x86-64 (Docker)
 ├── build_linux_bin.sh   Build Linux self-contained binary
 ├── build_macos_bin.sh   Build macOS self-contained binary
 ├── build_pkg.sh         Universal macOS app + .pkg installer
@@ -679,7 +680,7 @@ window actually did:
 
 ## Continuous integration
 
-GitHub Actions (`.github/workflows/ci.yml`) runs four jobs on every push to
+GitHub Actions (`.github/workflows/ci.yml`) runs five jobs on every push to
 `main`, on every pull request, and on manual dispatch:
 
 - **tests** — the offscreen suite on Python 3.11 and 3.12 with the PyQt6
@@ -696,6 +697,11 @@ GitHub Actions (`.github/workflows/ci.yml`) runs four jobs on every push to
   hardcoded, that the Qt SVG/PDF dependencies are declared, that a PNG twin
   ships for every bundled SVG, and that `s3duck-cli` and its module are in
   the package.
+- **AppImage** — builds it, then runs it on Debian 11 and Ubuntu 24.04 in
+  containers holding only what every desktop has, so a library the bundle
+  forgot is missing for real. Both command lines, the exit status, every
+  library of every Qt plugin, the optional modules, and the profile window on
+  an X server.
 - **end-to-end (MinIO)** — `make e2e-all`: `model.py` against a throwaway MinIO
   on the pinned SDK and on the oldest supported one, then the real window,
   headless, against the same server. Everything both suites need is a
@@ -736,6 +742,7 @@ make all          # everything this host can build (see below)
 make deb          # this machine's architecture
 make debs         # amd64 + arm64
 make rpm          # noarch .rpm (Docker)
+make appimage     # .AppImage for any x86-64 Linux (Docker)
 make bin          # self-contained Linux binary
 make win          # Windows .exe (Docker + Wine)
 make win-installer  # Windows setup .exe: per-user or Program Files
@@ -744,8 +751,8 @@ make clean        # build/, dist/, caches, PyInstaller leftovers
 ```
 
 ### Everything: `make all`
-On Linux it builds the Linux binary, the Windows `.exe`, both `.deb`s and the
-`.rpm`. On macOS it builds the universal `s3duck.app`, `.pkg` and `.dmg`.
+On Linux it builds the Linux binary, the AppImage, the Windows `.exe`, both
+`.deb`s and the `.rpm`. On macOS it builds the universal `s3duck.app`, `.pkg` and `.dmg`.
 PyInstaller cannot cross-build for macOS, so a full release is one run on
 each. Both runs list what they produced at the end.
 
@@ -769,6 +776,34 @@ host needs only Docker. It ships the same files as the `.deb`
 (`tools/stage_payload.sh` stages both) and depends on the distribution's
 `python3-pyqt6`, `qt6-qtsvg` and boto3. Output:
 `dist/s3duck-<version>-1.fc43.noarch.rpm`.
+
+### AppImage
+```bash
+make appimage               # or: bash build_appimage.sh
+make check-appimage         # run it on Debian 11 and Ubuntu 24.04
+```
+One file for any x86-64 Linux with glibc 2.31 or newer. It is built on Debian
+11 with every input pinned, as the Windows build is: the base image, the Debian
+snapshot, CPython, the AppImage runtime, and the wheels in
+`packaging/appimage/requirements.lock` (`make appimage-lock` after changing
+`requirements.txt`). Output: `dist/s3duck-<version>-x86_64.AppImage`.
+
+- **Inside** are CPython, the wheels and the files the `.deb` ships
+  (`tools/stage_payload.sh`), run as plain Python. A PyInstaller program sets
+  `LD_LIBRARY_PATH` for itself and for every program it starts, so a browser
+  or a `credential_process` would load the bundle's libraries; here each
+  library finds the others by relative path and nothing is exported.
+- **Qt is cut down** to the modules and plugins the app uses
+  (`packaging/appimage/bundle_qt.py`), and the XCB libraries a desktop may lack
+  are added. Left to the system are glibc and its kin, OpenGL, X11, Wayland,
+  fontconfig, D-Bus and PulseAudio.
+- **`keyring` and `awscrt`** are included, because nothing can be added to an
+  AppImage later.
+- **No libfuse2 is needed**: the runtime is the static one. Where FUSE is
+  missing altogether, `--appimage-extract-and-run` starts it anyway.
+- **`AppRun`** starts the window, or `s3duck_cli.py` when the first argument is
+  `--cli` or the file was started through a link named `s3duck-cli`. The
+  command a saved sync job copies names the AppImage itself.
 
 ### Linux binary (PyInstaller)
 ```bash

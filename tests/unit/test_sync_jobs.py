@@ -15,7 +15,7 @@ from PyQt6.QtWidgets import QApplication, QInputDialog, QMessageBox
 
 import s3duck
 from core.sync_jobs import (
-    job_command, make_job, parse_jobs, put_job, read_jobs, serialize_jobs,
+    cli_program, job_command, make_job, parse_jobs, put_job, read_jobs, serialize_jobs,
     write_jobs,
 )
 from core.two_way import load_state
@@ -79,6 +79,18 @@ class StoredJobTests(unittest.TestCase):
                 args = build_parser().parse_args(words[1:])
                 self.assertEqual((args.profile, args.name), (profile, name))
                 self.assertFalse(args.dry_run)
+
+    def test_an_appimage_names_itself_as_the_command(self):
+        """It installs no s3duck-cli for cron to find."""
+        env = {"APPIMAGE": "/home/u/My Apps/s3duck.AppImage",
+               "APPDIR": "/tmp/.mount_s3duckX"}
+        inside = "/tmp/.mount_s3duckX/usr/lib/s3duck/core/sync_jobs.py"
+        self.assertEqual(cli_program(env, inside), [env["APPIMAGE"], "--cli"])
+        # Started from a terminal that is itself an AppImage.
+        for other in ("/usr/lib/s3duck/core/sync_jobs.py",
+                      "/tmp/.mount_s3duckXY/core/sync_jobs.py"):
+            self.assertEqual(cli_program(env, other), ["s3duck-cli"])
+        self.assertEqual(cli_program({}, inside), ["s3duck-cli"])
 
 
 class _Server:
