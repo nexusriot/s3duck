@@ -20,24 +20,29 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libfontconfig1 \
         libfreetype6 \
         # QtMultimedia links against PulseAudio, its network stack against
-        # Kerberos and its FFmpeg backend against XRandR, even when nothing
+        # Kerberos and its FFmpeg backend against XRandR and VA-API, even when nothing
         # is played; without them the media preview cannot load a stream
         # and its end-to-end test can only skip or fail.
         libpulse0 \
         libgssapi-krb5-2 \
         libxrandr2 \
+        libva2 \
+        libva-drm2 \
+        libva-x11-2 \
     && rm -rf /var/lib/apt/lists/*
 
 # Pinned to requirements.txt: a GUI run that disagrees with the app about its
 # own Qt or SDK version is testing something else. There is no old-SDK variant
 # of this image — that axis is about parameters boto3 refuses client-side, and
 # tests/e2e already covers it without paying for Qt.
-ARG BOTO3_VERSION=1.42.44
-ARG PYQT_VERSION=6.7.0
-ARG CRYPTOGRAPHY_VERSION=46.0.4
+ARG BOTO3_VERSION=1.45.11
+ARG PYQT_VERSION=6.12.2
+ARG PYQT_PDF_VERSION=6.140.1
+ARG CRYPTOGRAPHY_VERSION=51.0.1
 RUN pip install --no-cache-dir \
         boto3==${BOTO3_VERSION} \
         PyQt6==${PYQT_VERSION} \
+        PyQt6-Pdf==${PYQT_PDF_VERSION} \
         cryptography==${CRYPTOGRAPHY_VERSION}
 
 WORKDIR /app

@@ -68,19 +68,20 @@ class _KnownSize(BaseSubscriber):
     An s3transfer subscriber that tells the transfer what the listing knew.
 
     s3transfer skips its HeadObject only when both the size and an ETag are
-    provided. The ETag is used solely to pin ranged GETs, and this is only
-    ever attached to an object below the multipart threshold -- one plain
-    GET -- so an empty one is enough to say "no HEAD needed".
+    provided. The ETag is used solely to pin ranged GETs, so for an object
+    below the multipart threshold -- one plain GET -- an empty one is enough
+    to say "no HEAD needed". Above it, the real one has to be given.
     """
 
-    def __init__(self, size):
+    def __init__(self, size, etag=""):
         self.size = int(size)
+        self.etag = etag
 
     def on_queued(self, future, **_kwargs):
         future.meta.provide_transfer_size(self.size)
         provide_etag = getattr(future.meta, "provide_object_etag", None)
         if provide_etag is not None:
-            provide_etag("")
+            provide_etag(self.etag)
 
 
 class DownloadMixin:
@@ -270,7 +271,8 @@ class DownloadMixin:
                               fetch=_download_one, local_root=folder_path,
                               mtime=mtime)
 
-    def _managed_download(self, bucket, key, out_path, size, callback):
+    def _managed_download(self, bucket, key, out_path, size, callback,
+                          etag="", extra_args=None):
         """
         One object through s3transfer, without its HEAD when we can spare it.
 
@@ -280,19 +282,23 @@ class DownloadMixin:
         A size we already know, for an object small enough to be fetched
         with one GET, is handed to the transfer instead; s3transfer then
         goes straight to the GetObject. Above the multipart threshold the
-        HEAD stays: it is what pins the ranged GETs to one ETag.
+        HEAD stays: it is what pins the ranged GETs to one ETag -- unless the
+        caller has made it and hands its *etag* over.
         """
         config = self.transfer_cfg_download
         known = _known_size(size)
-        if (known is None or known >= int(config.multipart_threshold)
+        if (known is None
+                or (known >= int(config.multipart_threshold) and not etag)
                 or not isinstance(self.client, botocore.client.BaseClient)):
+            extra = {"ExtraArgs": extra_args} if extra_args else {}
             self.client.download_file(bucket, key, out_path,
-                                      Callback=callback, Config=config)
+                                      Callback=callback, Config=config,
+                                      **extra)
             return
         with TransferManager(self.client, config) as manager:
             future = manager.download(
-                bucket, key, out_path,
-                subscribers=[_KnownSize(known),
+                bucket, key, out_path, extra_args=extra_args,
+                subscribers=[_KnownSize(known, etag),
                              ProgressCallbackInvoker(callback)])
             try:
                 future.result()
@@ -996,33 +1002,37 @@ class DownloadMixin:
             os.remove(meta_path)
 
     def download_object_version(self, key, version_id, local_path,
-                                progress_cb=None, cancel_event=None, log_fn=None):
-        """Download one specific version of an object to local_path."""
+                                progress_cb=None, cancel_event=None,
+                                log_fn=None, size=None):
+        """
+        Download one specific version of an object to local_path.
+
+        *size* is what the version listing said; a small version then costs
+        one GET.
+        """
         if not self.bucket:
             raise ValueError("Bucket is empty; select a bucket first")
         parent = os.path.dirname(local_path)
         if parent:
             os.makedirs(parent, exist_ok=True)
 
-        size = None
-        try:
-            head = self.client.head_object(
-                Bucket=self.bucket, Key=key, VersionId=version_id
-            )
-            size = head.get("ContentLength")
-        except Exception:
-            pass  # non-fatal; proceed without a known size
+        size, etag = _known_size(size), ""
+        if size is None:
+            try:
+                head = self.client.head_object(
+                    Bucket=self.bucket, Key=key, VersionId=version_id
+                )
+                size, etag = head.get("ContentLength"), head.get("ETag") or ""
+            except Exception:
+                pass  # non-fatal; proceed without a known size
 
         def _do():
-            self.client.download_file(
-                self.bucket, key, local_path,
-                ExtraArgs={"VersionId": version_id},
-                Callback=_BotoProgressAdapter(
+            self._managed_download(
+                self.bucket, key, local_path, size,
+                _BotoProgressAdapter(
                     size, key, progress_cb, cancel_event=cancel_event,
-                    limiter=self.rate_limiter,
-                ),
-                Config=self.transfer_cfg_download,
-            )
+                    limiter=self.rate_limiter),
+                etag=etag, extra_args={"VersionId": version_id})
 
         try:
             _do()

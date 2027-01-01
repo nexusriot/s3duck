@@ -56,6 +56,12 @@ RUN wineboot --init \
  && wine 'C:\Python\python.exe' --version \
  && wineserver -w
 
+# Qt 6.12 links against icuuc.dll, which Windows has had since version 10 and
+# Wine lacks. Any DLL of that name lets Qt load here, which is all PyInstaller
+# needs; it must not reach the exe, and both builds below check that.
+RUN cp "$WINEPREFIX/drive_c/Python/vcruntime140_1.dll" \
+       "$WINEPREFIX/drive_c/windows/system32/icuuc.dll"
+
 # Wheels are fetched by the *Linux* pip, asking for Windows/CPython 3.12 tags.
 # Wine's socket layer has broken pip's HTTPS (seen on Wine 8), and this keeps
 # every Wine step offline. The Windows pip then installs them with no index,
@@ -106,7 +112,8 @@ RUN --network=none \
         --add-data='resources/ducky.ico;resources/.' \
         --icon='resources/ducky.ico' \
         --distpath /out --workpath /tmp/pyi-build \
-        s3duck.py
+        s3duck.py \
+ && ! grep -qi icuuc /tmp/pyi-build/s3duck/Analysis-00.toc
 
 # ---------------------------------------------------------------------------
 
@@ -131,6 +138,7 @@ RUN --network=none \
         --icon='resources/ducky.ico' \
         --distpath /out --workpath /tmp/pyi-build \
         s3duck.py \
+ && ! grep -qi icuuc /tmp/pyi-build/s3duck/Analysis-00.toc \
  && test -f /out/s3duck/s3duck.exe && test -d /out/s3duck/_internal
 
 # ---------------------------------------------------------------------------

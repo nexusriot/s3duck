@@ -22,6 +22,7 @@ from core.vault import (
 from core.vault_check import DAMAGED, EMPTY, UNVERIFIED, VaultVerdict
 from s3.common import (
     plan_prefix_download, prefix_of, require_safe_local_destination,
+    run_parallel,
 )
 from ui.dialogs.history import OverwriteDialog
 from utils import (
@@ -721,11 +722,15 @@ class VaultDialog(DialogDismissMixin, QDialog):
 
         def _work(model, worker, cancel):
             failed = list(plan.failed)
-            for name in plan.folders:
+
+            def _make(name):
                 try:
                     model.vault_make_folder(cipher, folder, name, log_fn=log)
                 except Exception as exc:
                     failed.append((name, exc))
+
+            run_parallel(plan.folders, _make, model.parallel_files,
+                         cancel_event=cancel)
             outcome = model.vault_upload_many(
                 cipher, items, progress_cb=worker.report, cancel_event=cancel,
                 log_fn=log)

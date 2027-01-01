@@ -12,6 +12,8 @@ from unittest.mock import patch
 
 import botocore.exceptions
 
+import s3duck_cli
+
 from core.entries import Item
 from core.manifest import build_manifest
 from core.objects import restore_refusal_is_a_skip
@@ -62,7 +64,9 @@ class _Bucket:
 
     def list_tree(self, prefix="", with_etag=False):
         return {k[len(prefix):]: (len(v), 100.0) + (
-            (_md5(v),) if with_etag else ())
+            # Under SSE-KMS the ETag is no digest of the bytes.
+            (_md5(b"kms" + v if k in self.case.opaque else v),)
+            if with_etag else ())
             for k, v in self._rows(prefix) if not k.endswith("/")}
 
     def scan_prefix(self, prefix=""):
@@ -374,6 +378,34 @@ class VerifyTests(_Case):
                                    "s3://b/p/")
         self.assertEqual(EXIT_FAILED, code)
         self.assertIn("unverified\t", out)
+
+    def test_a_listed_md5_settles_it_without_a_request(self):
+        """A HEAD is for what the listing leaves open: a file that differs
+        from its ETag, or an object whose ETag is no digest."""
+        root = self._tree()
+        asked = []
+        real = _Bucket.head_with_checksum
+        with patch.object(_Bucket, "head_with_checksum", autospec=True,
+                          side_effect=lambda model, key:
+                          asked.append(key) or real(model, key)):
+            self.cli("verify", root, "s3://b/p/")
+        self.assertEqual(["p/d/diff", "p/kms"], sorted(asked))
+
+    def test_an_encrypted_bucket_is_hashed_once(self):
+        """After the first opaque ETag the rest are not tried against
+        theirs first."""
+        for i in range(6):
+            self.write(f"k/{i}", b"body")
+            self.store[f"k/{i}"] = b"body"
+        self.opaque = set(self.store)
+        self.heads = {key: {"ServerSideEncryption": "aws:kms"}
+                      for key in self.store}
+        with patch.object(_Bucket, "parallel_files", 1, create=True), \
+                patch.object(s3duck_cli.Cli, "_workers", return_value=1), \
+                patch.object(s3duck_cli, "file_matches_etag",
+                             return_value=False) as tried:
+            self.cli("verify", os.path.join(self.tmp.name, "k"), "s3://b/k/")
+        self.assertEqual(1, tried.call_count)
 
     def test_nothing_checked_is_a_failure(self):
         root = self._tree()

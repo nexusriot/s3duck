@@ -684,10 +684,10 @@ GitHub Actions (`.github/workflows/ci.yml`) runs five jobs on every push to
 `main`, on every pull request, and on manual dispatch:
 
 - **tests** — the offscreen suite on Python 3.11 and 3.12 with the PyQt6
-  pinned in `requirements.txt`, plus a 3.12 leg on the newest PyQt6, boto3 and
-  cryptography wheels. The same code has behaved differently on a wheel, a
-  pinned older wheel and Debian's `python3-pyqt6`, so more than one Qt is
-  covered on purpose.
+  pinned in `requirements.txt`, plus 3.12 legs on the newest PyQt6, boto3 and
+  cryptography wheels and on an older set (PyQt6 6.7). The same code has
+  behaved differently on a wheel, a pinned older wheel and Debian's
+  `python3-pyqt6`, so more than one Qt is covered on purpose.
 - **icons without the Qt SVG plugin** — strips PyQt6's SVG icon engine to
   reproduce Debian/Mint's `python3-pyqt6`, then requires every icon to still
   render from its bundled PNG twin. This is the environment that produced blank
@@ -697,7 +697,7 @@ GitHub Actions (`.github/workflows/ci.yml`) runs five jobs on every push to
   hardcoded, that the Qt SVG/PDF dependencies are declared, that a PNG twin
   ships for every bundled SVG, and that `s3duck-cli` and its module are in
   the package.
-- **AppImage** — builds it, then runs it on Debian 11 and Ubuntu 24.04 in
+- **AppImage** — builds it, then runs it on Ubuntu 22.04 and Debian 13 in
   containers holding only what every desktop has, so a library the bundle
   forgot is missing for real. Both command lines, the exit status, every
   library of every Qt plugin, the optional modules, and the profile window on
@@ -712,17 +712,22 @@ GitHub Actions (`.github/workflows/ci.yml`) runs five jobs on every push to
 | Dependency    | Version                    | Purpose                          |
 |---------------|----------------------------|----------------------------------|
 | Python        | ≥ 3.10                     | Runtime                          |
-| PyQt6         | 6.7.0 pinned               | GUI framework                    |
-| boto3         | ≥ 1.26.76 (1.42.44 pinned) | AWS / S3-compatible SDK          |
-| cryptography  | 46.0.4 pinned              | Fernet credential encryption     |
+| PyQt6         | 6.12.2 pinned              | GUI framework                    |
+| PyQt6-Pdf     | optional (6.140.1 pinned)  | PDF preview; part of PyQt6 itself before 6.12 (`python3-pyqt6.qtpdf` on Debian) |
+| boto3         | ≥ 1.26.76 (1.45.11 pinned) | AWS / S3-compatible SDK          |
+| cryptography  | 51.0.1 pinned (48.0.1 on macOS) | Fernet credential encryption |
 | keyring       | optional                   | Keep the credential key in the OS secret store |
 | QtMultimedia  | optional                   | Audio and video preview (part of the PyQt6 wheel; `python3-pyqt6.qtmultimedia` on Debian) |
 | awscrt        | optional                   | CRC32C and CRC64NVME upload checksums          |
-| PyNaCl        | optional (1.5.0 pinned)    | Encrypted vaults                                |
-| pyinstaller   | 6.18.0 pinned              | Binary packaging — installed by `requirements.txt`, used only by the build targets |
+| PyNaCl        | optional (1.6.2 pinned)    | Encrypted vaults                                |
+| pyinstaller   | 6.22.3 pinned              | Binary packaging — installed by `requirements.txt`, used only by the build targets |
 
 *Pinned* is the version in `requirements.txt`, which CI and the end-to-end
-images run; CI also runs the newest PyQt6, boto3 and cryptography wheels. The
+images run; CI also runs the newest PyQt6, boto3 and cryptography wheels, and a
+set about as old as what distributions package (PyQt6 6.7). The PyQt6 wheels
+need glibc 2.34 (Ubuntu 22.04, Debian 12) or macOS 14; on an older system use
+the distribution's packages. macOS keeps cryptography 48, the last with wheels
+for Intel Macs. The
 .deb takes the distribution's `python3-pyqt6`, `python3-boto3` and
 `python3-cryptography` with no minimum version. boto3 is exercised back to
 1.26.76 by the end-to-end suite's old-SDK leg: an SDK too old to send
@@ -780,10 +785,10 @@ host needs only Docker. It ships the same files as the `.deb`
 ### AppImage
 ```bash
 make appimage               # or: bash build_appimage.sh
-make check-appimage         # run it on Debian 11 and Ubuntu 24.04
+make check-appimage         # run it on Ubuntu 22.04 and Debian 13
 ```
-One file for any x86-64 Linux with glibc 2.31 or newer. It is built on Debian
-11 with every input pinned, as the Windows build is: the base image, the Debian
+One file for any x86-64 Linux with glibc 2.34 or newer. It is built on Debian
+12 with every input pinned, as the Windows build is: the base image, the Debian
 snapshot, CPython, the AppImage runtime, and the wheels in
 `packaging/appimage/requirements.lock` (`make appimage-lock` after changing
 `requirements.txt`). Output: `dist/s3duck-<version>-x86_64.AppImage`.
@@ -796,7 +801,7 @@ snapshot, CPython, the AppImage runtime, and the wheels in
 - **Qt is cut down** to the modules and plugins the app uses
   (`packaging/appimage/bundle_qt.py`), and the XCB libraries a desktop may lack
   are added. Left to the system are glibc and its kin, OpenGL, X11, Wayland,
-  fontconfig, D-Bus and PulseAudio.
+  fontconfig, D-Bus, PulseAudio and VA-API.
 - **`keyring` and `awscrt`** are included, because nothing can be added to an
   AppImage later.
 - **No libfuse2 is needed**: the runtime is the static one. Where FUSE is

@@ -8,12 +8,14 @@ from PyQt6.QtWidgets import (
     QAbstractItemView, QCheckBox, QDialog, QHBoxLayout, QInputDialog, QLabel,
     QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
 )
+from core.errors import TransferCancelled
 from core.multipart import (
     ABORT_RULE_ID, DEFAULT_ABORT_DAYS, ORPHAN, RESUMABLE, abort_rule_days,
     classify_incomplete_uploads, saved_upload_records, with_abort_rule,
 )
 from core.naming import _human_bytes
 from datetime import datetime, timedelta, timezone
+from s3.common import run_parallel
 from utils import (
     DialogDismissMixin, FuncWorker, join_qthread, release_worker_on_finish,
 )
@@ -408,14 +410,14 @@ class IncompleteUploadsDialog(DialogDismissMixin, QDialog):
         def _run(_w):
             failures = []
             aborted = []
-            for key, upload_id, record in targets:
-                if cancel.is_set():
-                    break
+
+            def _one(target):
+                key, upload_id, record = target
                 try:
                     clone.abort_multipart_upload(key, upload_id)
                 except Exception as exc:
                     failures.append(f"{key}: {exc}")
-                    continue
+                    return
                 aborted.append((key, upload_id))
                 if record:
                     # The resume record would only point a retry at a dead
@@ -424,6 +426,13 @@ class IncompleteUploadsDialog(DialogDismissMixin, QDialog):
                         os.remove(record)
                     except OSError:
                         pass
+
+            try:
+                run_parallel(targets, _one,
+                             getattr(clone, "parallel_files", 1),
+                             cancel_event=cancel)
+            except TransferCancelled:
+                pass    # what went through by then is still reported
             return {"failures": failures, "aborted": aborted}
 
         self._run(_run, self._on_aborted)

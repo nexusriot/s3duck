@@ -74,7 +74,8 @@ def trim(pyqt):
             shutil.rmtree(path)
     # FFmpeg, which the wheel brings along, is the one Qt picks; this one would
     # need the GStreamer of the system.
-    (qt / "plugins" / "multimedia" / "libgstreamermediaplugin.so").unlink()
+    (qt / "plugins" / "multimedia" / "libgstreamermediaplugin.so").unlink(
+        missing_ok=True)
     for path in (qt / "plugins" / "platforms").iterdir():
         if not PLATFORMS.match(path.name):
             path.unlink()

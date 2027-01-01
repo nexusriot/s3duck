@@ -61,7 +61,7 @@ IN
 }
 
 pids=()
-for base in debian:bullseye-slim ubuntu:24.04; do
+for base in ubuntu:22.04 debian:trixie-slim; do
   check_on "$base" & pids+=($!)
 done
 failed=0

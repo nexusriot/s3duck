@@ -624,25 +624,69 @@ class ListingMixin:
         """
         Return the subset of *keys* that already exist.
 
-        File targets are settled with one recursive listing per distinct
-        parent prefix rather than a HEAD per key. Folder targets are settled
-        with a one-key probe of the folder itself, which fixes two things
-        the shared listing got wrong: a top-level folder like "photos/" has
-        no parent, so its "parent prefix" was the bucket root and the check
-        listed EVERY object in the bucket to decide one question; and a
-        folder holding nothing but sub-folder placeholders was reported as
-        free, because the old scan only counted non-placeholder keys.
+        Files are settled by object_sizes, a listing for many of them rather
+        than a request each. A folder exists when anything at all is under
+        it, sub-folder placeholders included; see _existing_folders.
         """
         wanted = {k for k in keys if k}
         if not wanted or not self.bucket:
             return set()
-
         folders = {k for k in wanted if k.endswith("/")}
-        files = wanted - folders
+        return (self._existing_folders(folders)
+                | set(self.object_sizes(wanted - folders)))
 
-        found = {folder for folder in folders
-                 if self.prefix_has_anything(folder)}
+    def _existing_folders(self, folders) -> set:
+        """
+        Which of *folders* hold anything.
 
+        Three or more with one parent are looked for among the parent's own
+        sub-folders, a page of which is one request. What that page does not
+        settle is asked about folder by folder, a few at a time.
+        """
+        found, unknown = set(), set(folders)
+        siblings = {}
+        for folder in folders:
+            siblings.setdefault(
+                folder[:folder.rstrip("/").rfind("/") + 1], set()).add(folder)
+        for parent, group in siblings.items():
+            if len(group) < self.SHARED_LISTING_MIN:
+                continue
+            page = self.client.list_objects_v2(
+                Bucket=self.bucket, Prefix=parent, Delimiter="/")
+            hits = group & {row.get("Prefix")
+                            for row in page.get("CommonPrefixes") or []}
+            found |= hits
+            unknown -= hits
+            if not page.get("IsTruncated"):
+                # A "a//" is listed here as "a/", so its absence says nothing.
+                # Nor does that of "a/" beside a file "a": MinIO shows one.
+                # Under a file named as the parent it lists nothing at all.
+                files = {row.get("Key") for row in page.get("Contents") or []}
+                bare = not (files - {parent} or page.get("CommonPrefixes"))
+                if bare and parent and (
+                        self._object_size(parent[:-1]) is not None):
+                    continue
+                unknown -= {f for f in group if not f.endswith("//")
+                            and f[:-1] not in files}
+
+        def _probe(folder):
+            if self.prefix_has_anything(folder):
+                found.add(folder)
+
+        run_parallel(sorted(unknown), _probe, self.EXISTENCE_PROBE_LIMIT)
+        return found
+
+    def object_sizes(self, keys) -> dict:
+        """
+        ``{key: size}`` for those of *keys* that name an existing object.
+
+        One recursive listing per distinct parent prefix rather than a
+        request per key.
+        """
+        files = {k for k in keys if k}
+        if not files or not self.bucket:
+            return {}
+        found = {}
         prefixes = set()
         for key in files:
             prefixes.add(key.rsplit("/", 1)[0] + "/" if "/" in key else "")
@@ -650,7 +694,8 @@ class ListingMixin:
         # under "a/b/": listing both read the subtree twice. Only prefixes
         # with no ancestor in the set are listed.
         outer = _outermost_prefixes(prefixes)
-        shared = _common_folder(outer) if len(outer) >= 3 else None
+        shared = (_common_folder(outer)
+                  if len(outer) >= self.SHARED_LISTING_MIN else None)
         if shared is not None:
             # Sibling folders (a tree's leaf directories) each cost a
             # listing of their own. One listing of the parent answers for
@@ -660,25 +705,28 @@ class ListingMixin:
             budget = max(1, len(outer) // 2)
             targets = {k for k in files if k.startswith(shared)}
             done, hits = self._scan_pages(shared, targets, budget)
+            found.update(hits)
             if done:
-                return found | hits
-            found |= hits
-            files = files - hits
-        for prefix in outer:
+                return found
+            files = files - set(hits)
+
+        def _under(prefix):
             targets = {k for k in files if k.startswith(prefix)}
             if targets:
-                found |= self._existing_under(prefix, targets)
+                found.update(self._existing_under(prefix, targets))
+
+        run_parallel(outer, _under, self.EXISTENCE_PROBE_LIMIT)
         return found
 
     def _scan_pages(self, prefix, targets, max_pages):
         """
         List *prefix* for at most *max_pages* pages, looking for *targets*.
 
-        ``(complete, found)``: *complete* is False when the budget ran out
-        before the listing did, in which case *found* is only what the pages
-        read so far held.
+        ``(complete, {key: size})``: *complete* is False when the budget ran
+        out before the listing did, in which case only what the pages read so
+        far held is there.
         """
-        found = set()
+        found = {}
         token = None
         for _page in range(max_pages):
             params = {"Bucket": self.bucket, "Prefix": prefix}
@@ -687,18 +735,21 @@ class ListingMixin:
             resp = self.client.list_objects_v2(**params)
             for obj in resp.get("Contents") or []:
                 if obj.get("Key") in targets:
-                    found.add(obj["Key"])
+                    found[obj["Key"]] = int(obj.get("Size") or 0)
             token = resp.get("NextContinuationToken")
             if not resp.get("IsTruncated") or not token:
                 return True, found
         return False, found
 
     # Past this many still-unanswered keys, reading on is cheaper than
-    # asking about each one.
+    # asking about each one. Also how many are asked about at a time.
     EXISTENCE_PROBE_LIMIT = 8
+    # From this many on, one listing of what the targets share is tried
+    # before each is asked about.
+    SHARED_LISTING_MIN = 3
 
-    def _object_exists(self, key) -> bool:
-        """One request, a few bytes: does this exact key exist.
+    def _object_size(self, key):
+        """The size of this exact key, None when there is no such object.
 
         A listing of Prefix=key sorts the key itself before anything that
         merely extends it ("a.txt" before "a.txt.bak"), so MaxKeys=1 is
@@ -706,11 +757,13 @@ class ListingMixin:
         permission the rest of the overwrite check already does.
         """
         if self.in_directory_bucket():
-            return self._head_size(key) is not None
+            return self._head_size(key)
         resp = self.client.list_objects_v2(
             Bucket=self.bucket, Prefix=key, MaxKeys=1)
-        return any(obj.get("Key") == key
-                   for obj in resp.get("Contents") or [])
+        for obj in resp.get("Contents") or []:
+            if obj.get("Key") == key:
+                return int(obj.get("Size") or 0)
+        return None
 
     def _head_size(self, key):
         """
@@ -728,20 +781,27 @@ class ListingMixin:
             raise
         return int(head.get("ContentLength") or 0)
 
-    def _existing_under(self, prefix, targets) -> set:
+    def _existing_under(self, prefix, targets) -> dict:
         """
-        Which of *targets* (keys under *prefix*) exist.
+        ``{key: size}`` for those of *targets* (keys under *prefix*) that
+        exist.
 
         Reading the whole subtree to settle a handful of keys is what made
         one upload into a big folder cost a page per thousand objects it
         did not care about: the first page answers for a small folder, and
         when the folder turns out to be large the few keys still unknown are
-        asked about one by one rather than paging on through the rest.
+        asked about by name rather than paging on through the rest.
         """
+        found = {}
+
+        def _probe(key):
+            size = self._object_size(key)
+            if size is not None:
+                found[key] = size
+
         if len(targets) == 1:
-            (only,) = targets
-            return {only} if self._object_exists(only) else set()
-        found = set()
+            _probe(*targets)
+            return found
         pending = set(targets)
         token = None
         while pending:
@@ -753,16 +813,15 @@ class ListingMixin:
                 key = obj.get("Key")
                 if key in pending:
                     pending.discard(key)
-                    found.add(key)
+                    found[key] = int(obj.get("Size") or 0)
             if not resp.get("IsTruncated"):
                 return found
             token = resp.get("NextContinuationToken")
             if not token:
                 return found
             if len(pending) <= self.EXISTENCE_PROBE_LIMIT:
-                for key in sorted(pending):
-                    if self._object_exists(key):
-                        found.add(key)
+                run_parallel(sorted(pending), _probe,
+                             self.EXISTENCE_PROBE_LIMIT)
                 return found
         return found
 
@@ -770,26 +829,13 @@ class ListingMixin:
         # A bare file key is also a *prefix* of sibling keys that merely share
         # the name (e.g. "a.txt" vs "a.txt.bak"), so match it exactly.
         if key and not str(key).endswith("/"):
-            # The exact key sorts first under its own prefix, so the first
-            # entry answers; walking on paged through every sibling that
-            # merely starts with the name.
-            def _first():
-                if self.in_directory_bucket():
-                    return self._head_size(key) or 0
-                page = self.client.list_objects_v2(
-                    Bucket=self.bucket, Prefix=key, MaxKeys=1)
-                for obj in page.get("Contents", []) or []:
-                    if obj.get("Key") == key:
-                        return int(obj.get("Size") or 0)
-                return 0
-
             try:
-                return _first()
+                return self._object_size(key) or 0
             except Exception as exc:
                 if not self._is_region_error(exc):
                     raise
                 self.rebind_bucket()
-                return _first()
+                return self._object_size(key) or 0
         total = 0
         for k, s in self.get_keys(key):
             if not k.endswith("/"):

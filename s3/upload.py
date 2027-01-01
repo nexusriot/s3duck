@@ -562,6 +562,7 @@ class UploadMixin:
             if log_fn:
                 log_fn(f"this backend has no conditional writes; completing "
                        f"'{key}' without the precondition")
+            self._conditional_writes_refused(remember=True)
             self.client.complete_multipart_upload(**complete)
         # Only now is the record useless.
         try:
@@ -595,6 +596,22 @@ class UploadMixin:
             return True
         text = f"{code} {error.get('Message', '')}".lower()
         return "if-none-match" in text or "ifnonematch" in text
+
+    def _conditional_writes_refused(self, remember=False) -> bool:
+        """
+        Whether this endpoint is known to have no conditional writes.
+
+        Kept as _multi_delete_unsupported keeps its answer. Found out anew
+        for every file, each one's body was sent twice.
+        """
+        cache = getattr(self, "account_cache", None)
+        if cache is None:
+            cache = self.account_cache = {}
+        slot = ("no-conditional-write",
+                getattr(self, "profile_endpoint_url", ""))
+        if remember:
+            cache[slot] = True
+        return bool(cache.get(slot))
 
     def supports_conditional_create(self) -> bool:
         """
@@ -642,6 +659,7 @@ class UploadMixin:
                 if log_fn:
                     log_fn(f"this backend has no conditional writes; "
                            f"uploading '{key}' without the precondition")
+                self._conditional_writes_refused(remember=True)
                 return False
             raise
         if progress_cb is not None:
@@ -673,6 +691,10 @@ class UploadMixin:
             total = os.path.getsize(local_file)
         except Exception:
             total = None
+
+        if if_none_match and self._conditional_writes_refused():
+            # Learnt from an earlier file, whose body went out for nothing.
+            if_none_match = False
 
         if if_none_match and not self.supports_conditional_create():
             # An installed botocore too old to know the parameter would raise

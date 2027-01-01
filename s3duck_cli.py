@@ -43,7 +43,9 @@ from PyQt6.QtCore import QSettings
 
 from core.bucket_names import may_be_same_bucket, split_location
 from core.credentials import code_problem
-from core.integrity import file_matches_etag, normalize_etag
+from core.integrity import (
+    etag_is_opaque, file_matches_etag, normalize_etag,
+)
 from core.locations import parse_s3_location
 from core.manifest import compare_manifest, parse_manifest
 from core.naming import _human_bytes, as_epoch
@@ -59,6 +61,7 @@ from core.sync_plan import (
     build_sync_plan, compare_listed_etags, leave_linked_alone,
     links_to_report, listed_etag, local_delete_guard, local_form,
     make_sync_check, split_exclude_text, summarize_sync_plan,
+    sync_part_sizes,
 )
 from core.transfer_filter import EXCLUDE, build_filter
 from core.transfer_settings import (
@@ -587,6 +590,8 @@ class Cli:
         self._print_lock = threading.Lock()
         # {bucket: [core.cdn.changed_keys row, ...]} of what was written.
         self._changes = {}
+        # Set once `verify` meets an object whose ETag is no digest.
+        self._opaque_etags = False
         self.json = bool(getattr(args, "json", False))
 
     def emit(self, type_, **fields):
@@ -1054,8 +1059,22 @@ class Cli:
         if sys.stdin.readline().strip().lower() not in ("y", "yes"):
             raise CliError("cancelled; nothing was deleted")
 
+    def _named_sizes(self) -> dict:
+        """``{bucket: {key: size}}`` of the objects the arguments name one by
+        one, looked up together; what does not exist is left out."""
+        named = {}
+        for text in self.args.location:
+            if is_remote(text) and not self.args.recursive:
+                bucket, key = object_key(text)
+                if key and not key.endswith("/") and not has_wildcard(
+                        bucket) and not has_wildcard(key):
+                    named.setdefault(bucket, []).append(key)
+        return {bucket: self.model(bucket).object_sizes(keys)
+                for bucket, keys in named.items()}
+
     def cmd_rm(self):
         targets = []        # (bucket, key, size); a key ending "/" is a marker
+        sizes = self._named_sizes()
         for text in self.args.location:
             if not is_remote(text):
                 raise CliError(f"rm deletes s3:// objects only: {text}",
@@ -1084,8 +1103,12 @@ class Cli:
                 raise CliError(f"{text} is a prefix; use -r", EXIT_USAGE)
             else:
                 base = key[:len(key) - len(posixpath.basename(key))]
-                found = [(k, size) for k, size in model.get_keys(key)
-                         if k == key]
+                # What the shared lookup missed is asked for by name: MinIO
+                # leaves a key out of its folder's listing when a file has
+                # the folder's name.
+                found = ([(key, sizes[bucket][key])] if key in sizes[bucket]
+                         else [row for row in model.get_keys(key)
+                               if row[0] == key])
                 if not found:
                     raise CliError(
                         f"nothing found at {text} (a prefix wants -r)")
@@ -1530,7 +1553,8 @@ class Cli:
             keep = {a["rel"] for a in conflicts} | (set(state) - tracked)
             try:
                 record_two_way_pass(model, local, prefix, bucket, state_file,
-                                    keep, state, tracked=tracked)
+                                    keep, state, tracked=tracked,
+                                    trees=None if actions else found["trees"])
             except Exception as exc:
                 recorded = False
                 self.warn(f"could not record the two-way state: {exc}\n")
@@ -1650,15 +1674,46 @@ class Cli:
                 out.flush()
         return EXIT_OK
 
+    def _heads(self, objects, method):
+        """
+        HEAD all of *objects*, several at a time.
+
+        Returns ``answer(bucket, key)``, which gives the response or raises
+        what asking for it raised.
+        """
+        answers, asked = {}, []
+        for bucket, key in dict.fromkeys(objects):
+            try:
+                asked.append((self.model(bucket), bucket, key))
+            except Exception as exc:
+                answers[bucket, key] = None, exc
+
+        def _one(row):
+            model, bucket, key = row
+            try:
+                answers[bucket, key] = getattr(model, method)(key), None
+            except Exception as exc:
+                answers[bucket, key] = None, exc
+
+        run_parallel(asked, _one,
+                     self._workers(asked[0][0]) if asked else 1)
+
+        def answer(bucket, key):
+            head, exc = answers[bucket, key]
+            if exc is not None:
+                raise exc
+            return head
+
+        return answer
+
     def cmd_stat(self):
         objects = [self._one_object(text) for text in self.args.location]
         failed = 0
+        heads = self._heads(objects, "head_with_checksum")
         for index, (bucket, key) in enumerate(objects):
             where = f"s3://{bucket}/{key}"
             try:
-                model = self.model(bucket)
-                head = model.head_with_checksum(key)
-                facts = self._facts(model, head)
+                facts = self._facts(self.model(bucket), heads(bucket, key))
             except Exception as exc:
                 failed += 1
                 why = "no such object" if is_missing(exc) else str(exc)
@@ -1793,8 +1848,8 @@ class Cli:
     def _verify_copies(self, source, destination):
         """
         ``(status, location, detail)`` for everything in *source*, then for
-        what only *destination* has. Local files are read and hashed; of the
-        objects only the listing and a HEAD each are asked for.
+        what only *destination* has. Local files are read and hashed. The
+        listing's ETag settles most objects; a HEAD is for the others.
         """
         upward = is_remote(destination)
         local = source if upward else destination
@@ -1804,7 +1859,7 @@ class Cli:
             raise CliError("verify takes no wildcard; use --include",
                            EXIT_USAGE)
         model = self.model(bucket)
-        # (local path or "", key or "", size listed or None)
+        # (local path or "", key or "", (size, mtime, ETag) listed or None)
         pairs, extras = [], []
         if os.path.isdir(local) or (not upward and (
                 not key or key.endswith("/"))):
@@ -1813,8 +1868,8 @@ class Cli:
             prefix = key if not key or key.endswith("/") else key + "/"
             here = {rel for rel in scan_local_tree(local, strict=True)
                     if not self._excluded(rel)}
-            there = {rel: entry[0]
-                     for rel, entry in model.list_tree(prefix).items()
+            there = {rel: entry for rel, entry
+                     in model.list_tree(prefix, with_etag=True).items()
                      if not self._excluded(rel)}
             if upward:
                 for rel in sorted(here):
@@ -1841,11 +1896,11 @@ class Cli:
         rows, lock = {}, threading.Lock()
 
         def _one(item):
-            index, (path, name, size) = item
+            index, (path, name, listed) = item
             where = path if upward else f"s3://{bucket}/{name}"
             if path and name:
                 try:
-                    status, detail = self._verdict(model, path, name, size)
+                    status, detail = self._verdict(model, path, name, listed)
                 except Exception as exc:
                     status, detail = "error", str(exc)
             else:
@@ -1858,10 +1913,16 @@ class Cli:
         for where in extras:
             yield "extra", where, ""
 
-    def _verdict(self, model, path, key, size):
+    def _verdict(self, model, path, key, listed):
         """``(status, detail)`` of one local file against one object."""
         here = os.path.getsize(path)
-        if size is None or int(size) == here:
+        size = None if listed is None else int(listed[0])
+        if size == here and not self._opaque_etags:
+            guesses = [upload_part_size(here, part)
+                       for part in sync_part_sizes(model)]
+            if file_matches_etag(path, listed_etag(listed), guesses):
+                return "ok", ""
+        if size is None or size == here:
             try:
                 head = model.head_with_checksum(key)
             except Exception as exc:
@@ -1869,7 +1930,10 @@ class Cli:
                     return "missing", ""
                 raise
             size = int(head.get("ContentLength") or 0)
-        if int(size) != here:
+            # Encrypted under a key of its own, or so is the whole bucket:
+            # hashing the rest against their ETags first would be for nothing.
+            self._opaque_etags = self._opaque_etags or etag_is_opaque(head)
+        if size != here:
             return "mismatch", f"{here} bytes here, {size} in the bucket"
         same = model.digest_verdict(path, normalize_etag(head.get("ETag")),
                                     head=head, key=key)
@@ -1883,6 +1947,11 @@ class Cli:
     def _restore_targets(self):
         """``{(bucket, key): storage class}`` for the restore arguments."""
         targets = {}
+        heads = self._heads(
+            [object_key(text) for text in self.args.location
+             if is_remote(text) and not self.args.recursive
+             and not text.endswith("/") and not has_wildcard(text)
+             and object_key(text)[1]], "object_properties")
         for text in self.args.location:
             if not is_remote(text):
                 raise CliError(f"not an s3:// location: {text}", EXIT_USAGE)
@@ -1900,7 +1969,7 @@ class Cli:
                 raise CliError(f"{text} is a prefix; use -r", EXIT_USAGE)
             else:
                 try:
-                    head = self.model(bucket).object_properties(key)
+                    head = heads(bucket, key)
                 except Exception as exc:
                     if is_missing(exc):
                         raise CliError(f"no such object: {text} (a prefix "

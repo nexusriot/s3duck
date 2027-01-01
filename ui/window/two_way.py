@@ -47,6 +47,7 @@ def plan_two_way_pass(model, local_dir, prefix, state_file, exclude=None,
     plan = plan_two_way(local, remote, state, exclude=exclude,
                         identical=identical)
     return {"plan": plan, "state": state, "skipped": skipped,
+            "trees": (local, remote),
             "linked": links_to_report(local, exclude)}
 
 
@@ -56,10 +57,17 @@ def default_state_dir() -> str:
 
 
 def record_two_way_pass(model, local_dir, prefix, bucket, state_file,
-                        keep_old, old_state, tracked=None) -> int:
-    """Rescan both sides and write what they agree on; how many paths."""
-    local = scan_local_tree(local_dir, strict=True)
-    remote, _skipped = remote_digest_tree(model, prefix)
+                        keep_old, old_state, tracked=None, trees=None) -> int:
+    """
+    Write what both sides agree on; how many paths.
+
+    Both are scanned again for it, unless *trees* hands over the scans of a
+    pass that then found nothing to do.
+    """
+    if trees is None:
+        trees = (scan_local_tree(local_dir, strict=True),
+                 remote_digest_tree(model, prefix)[0])
+    local, remote = trees
     keep_old = set(keep_old) & (set(local) | set(remote))
     if tracked is not None:
         # Excluded paths and files that appeared after the preview

@@ -2,9 +2,11 @@
 """
 
 import botocore.exceptions
+import os
 from core.bucket_names import ACCESS_POINT, ALIAS
 from core.errors import TransferCancelled
 from s3.common import run_parallel
+from s3.listing import _outermost_prefixes
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 
@@ -117,6 +119,14 @@ class DeleteMixin:
         # (_delete_batch); emptying the whole bucket did not, so on the same
         # backend a folder could be deleted and its bucket could not.
         one_by_one = False
+        workers = getattr(self, "parallel_files", 1)
+
+        def _singly(entries):
+            # {"Key"} or {"Key", "VersionId"}: DeleteObject's own arguments.
+            run_parallel(
+                entries, lambda entry: bucket_client.delete_object(
+                    Bucket=bucket_name, **entry),
+                workers, cancel_event=cancel_event)
 
         def flush():
             nonlocal pending, deleted, one_by_one
@@ -128,9 +138,7 @@ class DeleteMixin:
             # MalformedXML, and the bucket could then never be emptied;
             # see _delete_batch.
             unsendable = [e for e in batch if not _xml_safe(e["Key"])]
-            for entry in unsendable:
-                _check_cancel()
-                bucket_client.delete_object(Bucket=bucket_name, **entry)
+            _singly(unsendable)
             deleted += len(unsendable)
             batch = [e for e in batch if _xml_safe(e["Key"])]
             if not one_by_one and batch:
@@ -148,11 +156,7 @@ class DeleteMixin:
                         log_fn(f"{bucket_name}: batch delete unsupported here; "
                                "deleting one by one")
             if one_by_one:
-                for entry in batch:
-                    _check_cancel()
-                    # entry is {"Key"} or {"Key", "VersionId"} -- exactly
-                    # DeleteObject's own arguments.
-                    bucket_client.delete_object(Bucket=bucket_name, **entry)
+                _singly(batch)
             # Counted before the check so the log says how far the purge got;
             # a refused key would otherwise be reported as deleted and the
             # DeleteBucket that follows would fail with an unexplained
@@ -229,15 +233,18 @@ class DeleteMixin:
         # In-flight multipart uploads hold parts that ListObjectsV2 never
         # reports, and S3 refuses DeleteBucket while they exist.
         _check_cancel()
+
+        def _abort(up):
+            if log_fn:
+                log_fn(f"{bucket_name}: aborting multipart upload {up['key']}")
+            bucket_client.abort_multipart_upload(
+                Bucket=bucket_name, Key=up["key"], UploadId=up["upload_id"])
+
         try:
-            for up in self.list_multipart_uploads(bucket_name=bucket_name,
-                                                  client_obj=bucket_client):
-                _check_cancel()
-                if log_fn:
-                    log_fn(f"{bucket_name}: aborting multipart upload {up['key']}")
-                bucket_client.abort_multipart_upload(
-                    Bucket=bucket_name, Key=up["key"], UploadId=up["upload_id"],
-                )
+            run_parallel(
+                self.list_multipart_uploads(bucket_name=bucket_name,
+                                            client_obj=bucket_client),
+                _abort, workers, cancel_event=cancel_event)
         except botocore.exceptions.ClientError as exc:
             code = exc.response.get("Error", {}).get("Code", "")
             if code not in ("NotImplemented", "NoSuchBucket"):
@@ -324,8 +331,7 @@ class DeleteMixin:
         # stay batched.
         unsendable = [k for k in keys if not _xml_safe(k)]
         if unsendable:
-            for k in unsendable:
-                self._delete_one(k, log_fn=log_fn)
+            self._delete_singly(unsendable, log_fn=log_fn)
             keys = [k for k in keys if _xml_safe(k)]
             if not keys:
                 return
@@ -404,6 +410,10 @@ class DeleteMixin:
         here it is one request. *done_cb(index)* is told the position in
         *keys* of each entry once it is gone, so a caller that tracks rows
         can still tell a resume which ones are finished.
+
+        What lies in another selected folder goes with that folder. Deleted
+        by both, it would end up under two delete markers on a versioned
+        bucket, and undoing the delete would take away only one.
         """
         self._guard_write()
         if not self.bucket:
@@ -412,18 +422,31 @@ class DeleteMixin:
         def _cancelled():
             return cancel_event is not None and cancel_event.is_set()
 
-        files = []
+        def _folder(row):
+            index, key = row
+            self.delete(key, log_fn=log_fn, cancel_event=cancel_event)
+            if done_cb is not None:
+                done_cb(index)
+
+        files, folders, inside = [], [], []
+        outer = tuple(_outermost_prefixes(
+            key for key in keys if key and str(key).endswith("/")))
+        walked = set()
         for index, key in enumerate(keys):
             if not key:
                 continue
-            if str(key).endswith("/"):
-                if _cancelled():
-                    raise TransferCancelled("cancelled")
-                self.delete(key, log_fn=log_fn, cancel_event=cancel_event)
-                if done_cb is not None:
-                    done_cb(index)
-            else:
-                files.append((index, key))
+            if str(key).startswith(outer):
+                if key not in outer or key in walked:
+                    inside.append(index)
+                    continue
+                walked.add(key)
+            (folders if str(key).endswith("/") else files).append((index, key))
+        # Each folder is a listing of its own, and none waits on another.
+        run_parallel(folders, _folder, getattr(self, "parallel_files", 1),
+                     cancel_event=cancel_event)
+        if done_cb is not None:
+            for index in inside:
+                done_cb(index)
         for start in range(0, len(files), self.DELETE_BATCH_SIZE):
             if _cancelled():
                 raise TransferCancelled("cancelled")
@@ -502,16 +525,23 @@ class DeleteMixin:
         return since + skew - cls.UNDO_SLACK
 
     def undelete(self, key: str, log_fn=None, since=None) -> int:
-        """
-        Undo a delete on a versioning-enabled bucket by removing the delete
-        markers it left behind. Returns how many objects came back.
+        """Undo the delete of one key or prefix; see undelete_rows."""
+        return self.undelete_rows([(key, since)], log_fn=log_fn)
 
-        *since* is when the delete being undone started. Only markers written
-        at or after it are removed: for a prefix ('foo/') the newest marker
-        of EVERY key underneath used to go, so undoing today's folder delete
-        also resurrected whatever had been deliberately deleted from that
-        folder a year ago. Without *since* nothing tells the two apart and
-        every newest marker is still removed.
+    # Keys whose markers are looked for at the same time.
+    UNDO_SCAN_WORKERS = 8
+
+    def undelete_rows(self, rows, log_fn=None, cancel_event=None) -> int:
+        """
+        Undo deletes on a versioning-enabled bucket by removing the delete
+        markers they left behind. Returns how many objects came back.
+
+        Each row is ``(key, since)``; *since* is when the delete being undone
+        started. Only markers written at or after it are removed: for a
+        prefix ('foo/') the newest marker of EVERY key underneath used to go,
+        so undoing today's folder delete also resurrected whatever had been
+        deliberately deleted from that folder a year ago. Without *since*
+        nothing tells the two apart and every newest marker is still removed.
 
         On a bucket without versioning there are no markers and the delete was
         permanent, so this reports 0 rather than pretending to succeed.
@@ -526,56 +556,20 @@ class DeleteMixin:
         self._guard_write()
         if not self.bucket:
             raise ValueError("Bucket is empty; select a bucket first")
-
-        exact = not key.endswith("/")
-
-        def _fetch_markers():
-            markers = []
-            unrecoverable = []
-            cutoff = None
-            paginator = self.client.get_paginator("list_object_versions")
-            for page in paginator.paginate(Bucket=self.bucket, Prefix=key):
-                if since is not None and cutoff is None:
-                    cutoff = self._undo_cutoff(since, page)
-                for dm in (page.get("DeleteMarkers", []) or []):
-                    marker_key = dm.get("Key")
-                    version_id = dm.get("VersionId")
-                    if not marker_key or not version_id:
-                        continue
-                    # Only the newest marker resurrects the object; older ones
-                    # belong to earlier delete/restore cycles.
-                    if not dm.get("IsLatest"):
-                        continue
-                    if exact and marker_key != key:
-                        continue
-                    if cutoff is not None:
-                        written = dm.get("LastModified")
-                        if written is None:
-                            # Cannot be shown to be this delete's.
-                            continue
-                        if written.tzinfo is None:
-                            written = written.replace(tzinfo=timezone.utc)
-                        if written < cutoff:
-                            continue
-                    if version_id == "null":
-                        unrecoverable.append(marker_key)
-                        continue
-                    markers.append((marker_key, version_id))
-            return markers, unrecoverable
-
+        rows = list(dict.fromkeys(tuple(row) for row in rows if row[0]))
         try:
-            markers, unrecoverable = _fetch_markers()
+            found = self._with_rebind(
+                lambda: self._find_markers(rows, cancel_event),
+                "reading delete markers", log_fn)
         except botocore.exceptions.ClientError as exc:
             code = exc.response.get("Error", {}).get("Code", "")
-            if code == "NotImplemented":
-                if log_fn:
-                    log_fn("Backend does not support versions; nothing to undo")
-                return 0
-            if not self._is_region_error(exc):
+            if code != "NotImplemented":
                 raise
-            self.rebind_bucket(log_fn=log_fn)
-            markers, unrecoverable = _fetch_markers()
+            if log_fn:
+                log_fn("Backend does not support versions; nothing to undo")
+            return 0
 
+        unrecoverable = [key for key, version in found if version == "null"]
         if unrecoverable and log_fn:
             shown = ", ".join(unrecoverable[:5])
             if len(unrecoverable) > 5:
@@ -584,8 +578,94 @@ class DeleteMixin:
                    "deleted while versioning was suspended, which removes the "
                    "unversioned copy outright. Any older versions are listed "
                    "under Versions.")
+        return self._remove_markers(
+            [row for row in found if row[1] != "null"], log_fn=log_fn)
 
-        return self._remove_markers(markers, log_fn=log_fn)
+    def _find_markers(self, rows, cancel_event=None) -> list:
+        """
+        ``[(key, version id), ...]`` of the newest markers *rows* name.
+
+        Selected files mostly sit side by side, so from three on one listing
+        of what their names share is tried, for at most half the requests
+        asking about each would take. What it does not reach is asked about
+        by name.
+        """
+        found = []
+        together = {}
+        for key, since in rows:
+            if not key.endswith("/"):
+                together.setdefault(since, []).append(key)
+        settled = set()
+        for since, keys in together.items():
+            if len(keys) >= self.SHARED_LISTING_MIN:
+                markers, seen = self._scan_markers(
+                    os.path.commonprefix(keys), since, set(keys),
+                    cancel_event, max_pages=len(keys) // 2)
+                found.extend(markers)
+                settled.update((key, since) for key in seen)
+
+        def _one(row):
+            key, since = row
+            markers, _seen = self._scan_markers(
+                key, since, None if key.endswith("/") else {key},
+                cancel_event)
+            found.extend(markers)
+
+        run_parallel([row for row in rows if row not in settled], _one,
+                     self.UNDO_SCAN_WORKERS, cancel_event=cancel_event)
+        # One key may be named by its own row and by its folder's.
+        return sorted(set(found))
+
+    def _scan_markers(self, prefix, since, wanted, cancel_event=None,
+                      max_pages=None):
+        """
+        ``(markers, settled keys)`` from the version listing of *prefix*.
+
+        *wanted* is the set of exact keys asked about, None for everything
+        under the prefix. The listing stops once all of them are settled, or
+        after *max_pages*.
+        """
+        markers, cutoff = [], None
+        pending = set(wanted or ())
+        pages = self.client.get_paginator("list_object_versions").paginate(
+            Bucket=self.bucket, Prefix=prefix)
+        for number, page in enumerate(pages, 1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise TransferCancelled("cancelled")
+            if since is not None and cutoff is None:
+                cutoff = self._undo_cutoff(since, page)
+            for dm in page.get("DeleteMarkers") or []:
+                key, version_id = dm.get("Key"), dm.get("VersionId")
+                # Only the newest marker resurrects the object; older ones
+                # belong to earlier delete/restore cycles.
+                if not key or not version_id or not dm.get("IsLatest"):
+                    continue
+                if wanted is not None and key not in wanted:
+                    continue
+                pending.discard(key)
+                if cutoff is not None:
+                    written = dm.get("LastModified")
+                    if written is None:
+                        continue    # cannot be shown to be this delete's
+                    if written.tzinfo is None:
+                        written = written.replace(tzinfo=timezone.utc)
+                    if written < cutoff:
+                        continue
+                markers.append((key, version_id))
+            if wanted is None:
+                continue
+            listed = (page.get("Versions") or []) + (
+                page.get("DeleteMarkers") or [])
+            pending -= {row.get("Key") for row in listed
+                        if row.get("IsLatest")}
+            # Names come in order and an exact key sorts first under itself,
+            # so past it there are only longer names.
+            if not pending or (len(wanted) == 1 and any(
+                    row.get("Key") not in wanted for row in listed)):
+                break
+            if max_pages is not None and number >= max_pages:
+                return markers, wanted - pending
+        return markers, set(wanted or ())
 
     def _remove_markers(self, markers, log_fn=None) -> int:
         """
@@ -600,14 +680,14 @@ class DeleteMixin:
         restored = 0
 
         def _single(pairs):
-            n = 0
-            for marker_key, version_id in pairs:
+            def _one(pair):
                 self.client.delete_object(
-                    Bucket=self.bucket, Key=marker_key, VersionId=version_id)
-                n += 1
+                    Bucket=self.bucket, Key=pair[0], VersionId=pair[1])
                 if log_fn:
-                    log_fn(f"restored {marker_key}")
-            return n
+                    log_fn(f"restored {pair[0]}")
+
+            run_parallel(pairs, _one, getattr(self, "parallel_files", 1))
+            return len(pairs)
 
         sendable = [m for m in markers if _xml_safe(m[0])]
         restored += _single([m for m in markers if not _xml_safe(m[0])])

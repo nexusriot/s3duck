@@ -53,9 +53,9 @@ Pre-built packages (`.deb`, `.rpm`, `.AppImage`, Windows installer, macOS
 `.pkg`) are on the
 [releases page](https://github.com/nexusriot/s3duck/releases/latest).
 
-The AppImage runs on any x86-64 Linux desktop from about 2020 on, with nothing
-to install: make it executable and start it. `--cli` makes it the command-line
-tool, and so does a link named `s3duck-cli`:
+The AppImage runs on any x86-64 Linux desktop from about 2022 on (Ubuntu 22.04,
+Debian 12), with nothing to install: make it executable and start it. `--cli`
+makes it the command-line tool, and so does a link named `s3duck-cli`:
 
 ```bash
 chmod +x s3duck-*-x86_64.AppImage
@@ -71,7 +71,8 @@ sudo apt install python3-boto3 python3-cryptography python3-pyqt6 \
 python3 s3duck.py
 ```
 
-Or in a virtualenv (Python ≥ 3.10):
+Or in a virtualenv (Python ≥ 3.10, on Ubuntu 22.04, Debian 12, macOS 14 or
+newer):
 
 ```bash
 make venv

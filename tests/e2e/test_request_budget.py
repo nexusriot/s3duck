@@ -126,6 +126,45 @@ class ModelRequestBudgetTests(ServerCase):
         # first page, then one probe per key still unknown (<= 2 here)
         self.assertLessEqual(self.counter.snapshot()["ListObjectsV2"], 3)
 
+    def test_overwrite_check_of_sibling_folders_is_one_listing(self):
+        for i in range(6):
+            self.put(f"sib/{i}/f")
+        self.counter.reset()
+        names = [f"sib/{i}/" for i in range(10)]
+        self.assertEqual(self.model.existing_keys(names), set(names[:6]))
+        self.assertEqual(self.counter.snapshot(), {"ListObjectsV2": 1})
+
+    def test_a_folder_hidden_by_a_file_of_its_name_is_still_found(self):
+        """MinIO lists "up/f" and not "up/f/", and under a file "up" nothing
+        at all; a folder upload would then overwrite without a question."""
+        for key in ("hid/f", "hid/f/x", "hid/g/x", "hid/h/x", "hid"):
+            self.put(key)
+        names = ["hid/f/", "hid/g/", "hid/h/"]
+        self.assertEqual(
+            self.model.existing_keys(names + ["hid/none/"]),
+            {name for name in names if self.model.prefix_has_anything(name)})
+
+    def test_undoing_the_delete_of_a_selection_is_two_requests(self):
+        name = unique_bucket("undo")
+        other = make_model(bucket=name)
+        other.client.create_bucket(Bucket=name)
+        try:
+            other.client.put_bucket_versioning(
+                Bucket=name, VersioningConfiguration={"Status": "Enabled"})
+            keys = [f"d/f{i}" for i in range(15)]
+            for key in keys:
+                other.client.put_object(Bucket=name, Key=key, Body=b"x")
+            other.delete_keys(["d/", *keys])
+            counter = RequestCounter(other.client)
+            self.assertEqual(
+                other.undelete_rows([(key, None) for key in keys]), 15)
+            self.assertEqual(counter.snapshot(),
+                             {"ListObjectVersions": 1, "DeleteObjects": 1})
+            listed = other.client.list_objects_v2(Bucket=name)
+            self.assertEqual(listed.get("KeyCount"), 15)
+        finally:
+            purge_bucket(other.client, name)
+
     def test_overwrite_check_of_a_tree_of_leaf_folders_is_one_listing(self):
         keys = [f"tr/d{d}/s{s}/f{i}" for d in range(3) for s in range(2)
                 for i in range(5)]

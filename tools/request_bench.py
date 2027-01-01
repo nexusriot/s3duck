@@ -38,12 +38,15 @@ from workers.transfer import Worker
 
 _lock = threading.Lock()
 _counts = collections.Counter()
+_identical = collections.Counter()
 _original = botocore.client.BaseClient._make_api_call
 
 
 def _counting(self, operation_name, api_params):
     with _lock:
         _counts[operation_name] += 1
+        _identical[operation_name, repr(sorted(
+            (k, v) for k, v in api_params.items() if k != "Body"))] += 1
     return _original(self, operation_name, api_params)
 
 
@@ -69,6 +72,7 @@ class Measure:
     def __enter__(self):
         with _lock:
             _counts.clear()
+            _identical.clear()
             _clients_built[0] = 0
         self.t0 = time.monotonic()
         return self
@@ -77,6 +81,9 @@ class Measure:
         self.seconds = time.monotonic() - self.t0
         with _lock:
             self.counts = dict(_counts)
+            # The same question asked twice within one operation.
+            self.repeats = [f"{n}x {op} {params}" for (op, params), n
+                            in _identical.items() if n > 1]
             self.clients = _clients_built[0]
         return False
 
@@ -147,7 +154,8 @@ class Bench:
                 self.results.append({"name": name, "seconds": round(m.seconds, 2),
                                      "requests": sum(m.counts.values()),
                                      "clients": m.clients,
-                                     "ops": m.counts, "note": note})
+                                     "ops": m.counts, "repeats": m.repeats,
+                                     "note": note})
             except Exception as exc:  # report and continue
                 self.results.append({"name": fn.__name__, "error": repr(exc)})
         return self.results
@@ -690,6 +698,151 @@ def delete_big_folder(b):
     return "delete folder of 2500", m, ""
 
 
+def _cli(b, *words, ok=(0,)):
+    """One command line, measured; *words* may name keys with "s3:key"."""
+    argv = _cli_args() + [
+        f"s3://{b.bucket}/{w[3:]}" if w.startswith("s3:") else w
+        for w in words]
+    with open(os.devnull, "w") as sink, Measure() as m:
+        rc = s3duck_cli.main(argv, out=sink)
+    assert rc in ok, rc
+    return m
+
+
+@scenario
+def cli_rm_one_among_siblings(b):
+    """Delete "app" while 1,500 other keys start with the same name."""
+    b.seed("rm1/app", 1500, size=16)
+    b.setup_client.put_object(Bucket=b.bucket, Key="rm1/app", Body=b"x")
+    return "cli rm of one key with 1500 siblings", _cli(
+        b, "rm", "-f", "s3:rm1/app"), ""
+
+
+@scenario
+def cli_rm_20_keys(b):
+    b.seed("rm20/", 20)
+    return "cli rm of 20 named keys", _cli(
+        b, "rm", "-f", *(f"s3:rm20/o{i:05d}" for i in range(20))), ""
+
+
+@scenario
+def cli_stat_20_keys(b):
+    b.seed("stat/", 20)
+    return "cli stat of 20 keys", _cli(
+        b, "stat", *(f"s3:stat/o{i:05d}" for i in range(20))), ""
+
+
+@scenario
+def cli_restore_20_keys(b):
+    b.seed("stat/", 20)
+    return "cli restore --dry-run of 20 keys", _cli(
+        b, "restore", "--dry-run",
+        *(f"s3:stat/o{i:05d}" for i in range(20))), ""
+
+
+@scenario
+def cli_verify_tree(b):
+    root = os.path.join(b.tmp, "verify")
+    _write_tree(root, {f"d{i % 4}/f{i}.bin": 2048 for i in range(120)})
+    _cli(b, "cp", "-r", root + "/", "s3:verify/")
+    return "cli verify of 120 files", _cli(
+        b, "verify", root, "s3:verify/"), ""
+
+
+@scenario
+def undelete_20_keys(b):
+    """Undo of 20 selected files, one of them with 1,500 siblings."""
+    name = unique_bucket("benchu")
+    b.setup_client.create_bucket(Bucket=name)
+    try:
+        b.setup_client.put_bucket_versioning(
+            Bucket=name, VersioningConfiguration={"Status": "Enabled"})
+        keys = [f"u/f{i:02d}" for i in range(19)] + ["u/app"]
+        with ThreadPoolExecutor(16) as pool:
+            list(pool.map(lambda k: b.setup_client.put_object(
+                Bucket=name, Key=k, Body=b"x"),
+                keys + [f"u/app.{i:05d}" for i in range(1500)]))
+        model = make_model(bucket=name)
+        model.enter_bucket(name)
+        model.delete_keys(keys)
+        with Measure() as m:
+            _worker(model, "undelete", [(key, None) for key in keys])
+        assert len(model.existing_keys(keys)) == 20
+        return "undo delete of 20 files", m, ""
+    finally:
+        purge_bucket(b.setup_client, name)
+
+
+@scenario
+def move_20_files_to_profile(b):
+    b.seed("mp/", 20)
+    model = b.model()
+    job = [(f"mp/o{i:05d}", f"mp-dst/o{i:05d}", False) for i in range(20)]
+    with Measure() as m:
+        _worker(model, "move_to_profile", job, dest_model=b.model())
+    return "move 20 files to another profile", m, ""
+
+
+@scenario
+def download_20_versions(b):
+    b.seed("ver/", 20)
+    out = os.path.join(b.tmp, "versions")
+    os.makedirs(out, exist_ok=True)
+    job = [(f"ver/o{i:05d}", "null", os.path.join(out, str(i)), 1024)
+           for i in range(20)]
+    model = b.model()
+    with Measure() as m:
+        _worker(model, "download_versions", job)
+    return "download 20 old versions", m, ""
+
+
+@scenario
+def tag_40_objects_again(b):
+    """The tags are already there: nothing is left to write."""
+    b.seed("retag/", 40)
+    model = b.model()
+    job = [("retag/", True, {"team": "bench"}, [], False)]
+    _worker(model, "set_tags", job)
+    with Measure() as m:
+        _worker(model, "set_tags", job)
+    return "tag 40 objects that have the tag", m, ""
+
+
+@scenario
+def overwrite_check_10_folders(b):
+    b.seed("ow/d0/", 1)
+    model = b.model()
+    with Measure() as m:
+        model.existing_keys([f"ow/d{i}/" for i in range(10)])
+    return "overwrite check for 10 folders", m, ""
+
+
+@scenario
+def delete_10_folders(b):
+    for d in range(10):
+        b.seed(f"df/d{d}/", 5)
+    model = b.model()
+    with Measure() as m:
+        _worker(model, "delete", [f"df/d{d}/" for d in range(10)])
+    return "delete 10 selected folders", m, ""
+
+
+@scenario
+def empty_bucket_with_20_uploads(b):
+    name = unique_bucket("benchm")
+    b.setup_client.create_bucket(Bucket=name)
+    try:
+        for i in range(20):
+            b.setup_client.create_multipart_upload(Bucket=name, Key=f"m{i}")
+        model = make_model(bucket=name)
+        model.enter_bucket(name)
+        with Measure() as m:
+            model.empty_bucket(name)
+        return "empty a bucket with 20 open uploads", m, ""
+    finally:
+        purge_bucket(b.setup_client, name)
+
+
 def _cli_args():
     os.environ["AWS_ACCESS_KEY_ID"] = os.environ.get(
         "S3DUCK_TEST_ACCESS_KEY", "minioadmin")
@@ -719,6 +872,8 @@ def main():
         print(f"{r['name']:<{width}}  {r['requests']:>5} req  "
               f"{r['seconds']:>7.2f}s  {r['clients']:>2} cli  "
               f"{ops}  {r['note']}")
+        for line in r["repeats"]:
+            print(f"    REPEATED {line[:200]}")
     if args.json:
         with open(args.json, "w") as handle:
             json.dump(results, handle, indent=1)

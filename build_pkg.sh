@@ -46,7 +46,7 @@ mkdir -p "$wheels/arm64" "$wheels/x86_64" "$wheels/fused"
 for arch in arm64 x86_64; do
   "$venv/bin/pip" download -q -r requirements.txt -d "$wheels/$arch" \
     --only-binary=:all: --implementation cp --python-version "$py_ver" \
-    --platform "macosx_11_0_$arch"
+    --platform "macosx_14_0_$arch"  # what PyQt6 6.12 is built for
 done
 
 for whl in "$wheels"/arm64/*.whl; do
@@ -55,7 +55,7 @@ for whl in "$wheels"/arm64/*.whl; do
     cp "$whl" "$wheels/fused/"          # universal2 or pure Python
     continue
   fi
-  dist_ver=$(cut -d- -f1-2 <<<"$name")   # e.g. PyQt6_Qt6-6.7.3
+  dist_ver=$(cut -d- -f1-2 <<<"$name")   # e.g. PyQt6_Qt6-6.12.1
   other=$(ls "$wheels/x86_64/$dist_ver"-*.whl 2>/dev/null | head -1 || true)
   if [ -z "$other" ]; then
     echo "no x86_64 wheel for $name (different version resolved?)"; exit 1

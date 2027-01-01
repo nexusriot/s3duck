@@ -6,6 +6,7 @@ written for one area was invisible to the next and got written twice.
 
 import botocore.session
 import contextlib
+import gc
 import hashlib
 import io
 import main_window
@@ -101,6 +102,10 @@ def make_main_window(current_dir, qsettings, **profile_fields):
     twenty, so a test that cared about one late field had to count the ones
     before it. The defaults here are what nearly every call passed.
     """
+    # A window left over from an earlier test goes now. Collected while Qt
+    # walks its window list to show a modal dialog -- it calls into Python on
+    # the way -- it is freed under that walk, and the process crashes.
+    gc.collect()
     fields = dict(profile_name="prof", url="https://s3.amazonaws.com",
                   region="us-east-1", bucket="", access_key="AK",
                   secret_key="SK")

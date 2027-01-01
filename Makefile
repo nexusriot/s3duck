@@ -152,7 +152,7 @@ rpm:
 	bash build_rpm.sh
 	@echo ">> $(DIST_DIR)/$(APP)-$(VERSION)-1.*.noarch.rpm"
 
-# One file for any x86-64 distribution with glibc 2.31 or newer, with its own
+# One file for any x86-64 distribution with glibc 2.34 or newer, with its own
 # Python and Qt: packaging/appimage/. Needs only Docker.
 .PHONY: appimage
 appimage:
@@ -169,7 +169,7 @@ appimage-lock:
 	grep -v '^pyinstaller' requirements.txt \
 		| cat - packaging/appimage/requirements-extra.txt \
 		| uv pip compile - \
-		--python-platform x86_64-manylinux_2_28 --python-version 3.12 \
+		--python-platform x86_64-manylinux_2_34 --python-version 3.12 \
 		--only-binary :all: --generate-hashes --no-header \
 		-o packaging/appimage/requirements.lock
 

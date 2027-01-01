@@ -59,6 +59,9 @@ class _Bucket:
     def get_keys(self, prefix, log_fn=None):
         return [(key, len(body)) for key, body in self._mine(prefix)]
 
+    def object_sizes(self, keys):
+        return {key: len(body) for key, body in self._mine() if key in keys}
+
     def upload_file(self, path, key, **_kw):
         self._guard()
         with open(path, "rb") as handle:

@@ -409,7 +409,7 @@ class VersionsDialog(DialogDismissMixin, QDialog):
         if not path:
             return
         key = self._key
-        vid = v["version_id"]
+        vid, size = v["version_id"], v["size"]
         clone = self._model.clone_for_worker()
         cancel = threading.Event()
 
@@ -424,7 +424,8 @@ class VersionsDialog(DialogDismissMixin, QDialog):
             def _cb(total, cur, _k):
                 w.progress.emit(int(cur), int(total or 0))
             clone.download_object_version(
-                key, vid, path, progress_cb=_cb, cancel_event=cancel
+                key, vid, path, progress_cb=_cb, cancel_event=cancel,
+                size=size
             )
             return path
 

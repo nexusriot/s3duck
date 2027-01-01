@@ -697,11 +697,17 @@ class ObjectAdminMixin:
 
     def update_object_tags(self, key: str, add=None, remove=None,
                            replace=False) -> list:
-        """Read-modify-write one object's tags. Returns the stored TagSet."""
+        """
+        Read-modify-write one object's tags. Returns the stored TagSet.
+
+        A set that already is as asked is not written again: the write is
+        the dear half of the two.
+        """
         self._guard_write()
         current = [] if replace else self.get_object_tags(key)
         tags = self.merge_tags(current, add=add, remove=remove, replace=replace)
-        self.put_object_tags(key, tags)
+        if replace or tags != self.merge_tags(current):
+            self.put_object_tags(key, tags)
         return tags
 
     def get_object_tags(self, key: str) -> list:

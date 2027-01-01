@@ -14,9 +14,9 @@ FROM python:3.12-slim
 # PutObject, ChecksumType) are refused client-side by boto3 before a request
 # is ever sent. Only a run on an old SDK exercises the code that stands down
 # from them; see the runner-old service in docker-compose.yml.
-ARG BOTO3_VERSION=1.42.44
+ARG BOTO3_VERSION=1.45.11
 RUN pip install --no-cache-dir boto3==${BOTO3_VERSION} \
-    cryptography==46.0.4 PyNaCl==1.5.0
+    cryptography==51.0.1 PyNaCl==1.6.2
 
 WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1

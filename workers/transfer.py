@@ -5,12 +5,15 @@ on a throttle because a byte-accurate signal per chunk is enough to make the
 UI thread the bottleneck.
 """
 
+import collections
 import functools
+import itertools
 import os
 import tempfile
 import threading
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 from core.bulk_edit import is_archived
 from core.bucket_names import may_be_same_bucket
@@ -494,16 +497,13 @@ class Worker(QObject):
                     f"'{overlap[0]}': both profiles point at the same "
                     "bucket. Use a temporary name first.")
         copied_sources = self._copy_rows_to_profile(require_manifest=True)
+        doomed = []
         for src_key, manifest in copied_sources:
-            if self._cancel_event.is_set():
-                raise TransferCancelled("cancelled")
             self.progress.emit(f"removing {src_key}")
-            if manifest is None:
-                self.data_model.delete(src_key, log_fn=self.progress.emit,
-                                       cancel_event=self._cancel_event)
-            else:
-                self.data_model.delete_exact(manifest, log_fn=self.progress.emit,
-                                             cancel_event=self._cancel_event)
+            doomed.extend([src_key] if manifest is None else manifest)
+        # One batch for the lot, as in move().
+        self.data_model.delete_exact(doomed, log_fn=self.progress.emit,
+                                     cancel_event=self._cancel_event)
 
     def _copy_rows_to_profile(self, require_manifest=False):
         if self.dest_model is None:
@@ -903,6 +903,47 @@ class Worker(QObject):
                 f"{len(failures)} object(s) could not be tagged:\n\n"
                 + "\n".join(failures[:10]))
 
+    # Objects up to this size are fetched ahead of their turn in an archive.
+    ZIP_AHEAD_BYTES = 4 * 1024 * 1024
+
+    def _bodies_in_order(self, entries):
+        """
+        ``(key, blocks)`` for each ``(key, size)``, in order.
+
+        An archive is written one file after another, and small ones read
+        that way cost a round trip each, back to back. They are fetched
+        several at a time and held until their turn, never more than twice
+        as many as are in flight; a large one is streamed when it comes.
+        """
+        def _stream(key):
+            return self.data_model.stream_object(
+                key, cancel_event=self._cancel_event)
+
+        workers = self._file_workers
+        if workers <= 1:
+            for key, _size in entries:
+                yield key, _stream(key)
+            return
+        ahead = collections.deque()
+        upcoming = iter(entries)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            try:
+                while True:
+                    for key, size in itertools.islice(
+                            upcoming, 2 * workers - len(ahead)):
+                        ahead.append((key, pool.submit(
+                            lambda key=key: list(_stream(key)))
+                            if size <= self.ZIP_AHEAD_BYTES else None))
+                    if not ahead:
+                        return
+                    key, fetched = ahead.popleft()
+                    yield key, (fetched.result() if fetched is not None
+                                else _stream(key))
+            finally:
+                for _key, fetched in ahead:
+                    if fetched is not None:
+                        fetched.cancel()
+
     @job_runner("zip download")
     def zip_download(self):
         """
@@ -913,6 +954,7 @@ class Worker(QObject):
         archive = None
         staged = None
         staged_file = None
+        bodies = None
         try:
             zip_path = self.job[0][0]
             base_prefix = self.job[0][1]
@@ -959,15 +1001,15 @@ class Worker(QObject):
             staged_file = os.fdopen(fd, "w+b")
             archive = zipfile.ZipFile(
                 staged_file, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True)
-            for key, _size in entries:
+            bodies = self._bodies_in_order(entries)
+            for key, blocks in bodies:
                 if self._cancel_event.is_set():
                     raise TransferCancelled("cancelled")
                 arcname = key[len(base_prefix):] if key.startswith(base_prefix) else key
                 arcname = arcname.lstrip("/") or os.path.basename(key)
                 self.progress.emit(f"archiving {key}")
                 with archive.open(arcname, "w") as target:
-                    for block in self.data_model.stream_object(
-                            key, cancel_event=self._cancel_event):
+                    for block in blocks:
                         target.write(block)
                         done += len(block)
                         _emit(done)
@@ -982,6 +1024,8 @@ class Worker(QObject):
             self.batch_progress.emit(int(done), int(total_bytes_all))
             self.progress.emit(f"wrote {len(entries)} object(s) to {zip_path}")
         finally:
+            if bodies is not None:
+                bodies.close()
             if archive is not None:
                 try:
                     archive.close()
@@ -999,15 +1043,12 @@ class Worker(QObject):
     def undelete(self):
         # job = [(key,)] or [(key, since)]: *since* is when the delete being
         # undone started, so only the markers it wrote are removed.
-        restored = 0
-        for row in self.job:
-            key = row[0]
-            since = row[1] if len(row) > 1 else None
-            if self._cancel_event.is_set():
-                raise TransferCancelled("cancelled")
+        rows = [(row[0], row[1] if len(row) > 1 else None)
+                for row in self.job]
+        for key, _since in rows:
             self.progress.emit(f"restoring {key}")
-            restored += self.data_model.undelete(
-                key, log_fn=self.progress.emit, since=since)
+        restored = self.data_model.undelete_rows(
+            rows, log_fn=self.progress.emit, cancel_event=self._cancel_event)
         if restored:
             self.progress.emit(f"restored {restored} object(s)")
         else:
@@ -1386,7 +1427,7 @@ class Worker(QObject):
         failures = []
 
         def _one(pair):
-            index, (key, version_id, path, _size) = pair
+            index, (key, version_id, path, size) = pair
 
             def _cb(_total, current, _key):
                 if self._cancel_event.is_set():
@@ -1404,7 +1445,7 @@ class Worker(QObject):
                 self.data_model.download_object_version(
                     key, version_id, path, progress_cb=_cb,
                     cancel_event=self._cancel_event,
-                    log_fn=self.progress.emit)
+                    log_fn=self.progress.emit, size=size)
             except TransferCancelled:
                 raise
             except Exception as exc:

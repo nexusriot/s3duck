@@ -1221,9 +1221,9 @@ class UndeleteWorkerTests(unittest.TestCase):
         def __init__(self):
             self.calls = []
 
-        def undelete(self, key, log_fn=None, since=None):
-            self.calls.append((key, since))
-            return 1
+        def undelete_rows(self, rows, log_fn=None, cancel_event=None):
+            self.calls.extend(rows)
+            return len(rows)
 
     def test_the_start_time_reaches_the_model(self):
         model = self.FakeModel()

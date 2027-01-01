@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
-# The AppImage: one file that runs on any x86-64 desktop with glibc 2.31 or
-# newer (Debian 11, Ubuntu 20.04, Fedora, Arch, …), nothing installed.
+# The AppImage: one file that runs on any x86-64 desktop with glibc 2.34 or
+# newer (Ubuntu 22.04, Debian 12, RHEL 9, Fedora, Arch, …), nothing installed.
 #
 # Inside is a relocatable CPython, the wheels of requirements.lock and the
 # same files as the .deb (tools/stage_payload.sh), run as plain Python. Not
@@ -14,12 +14,11 @@
 #
 # Build with `make appimage` (BuildKit required). The AppImage lands in dist/.
 
-# The oldest glibc supported: what is copied from here runs on all later ones.
-FROM debian:bullseye-slim@sha256:e5b6442dd2e9684cf5e87d8338b5968f3b348636fc0be6d7850a381e3731a2bd AS toolchain
+# PyQt6's wheels need glibc 2.34 themselves. The few libraries copied from here
+# must not ask for more either: bundle_qt.py checks every file.
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS toolchain
 
-# The last one with all of Debian 11: its security support ended the day before,
-# and later snapshots list packages they no longer hold.
-ARG DEBIAN_SNAPSHOT=20260901T000000Z
+ARG DEBIAN_SNAPSHOT=20261101T000000Z
 ARG PYTHON_BUILD=20261215
 ARG PYTHON_VERSION=3.12.16
 ARG PYTHON_SHA256=482ab7e324d42b0701f9ae88a8a86e9591b84a9a89d69e91d760796474609aad
@@ -33,7 +32,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PIP_NO_CACHE_DIR=1
 
 RUN rm -f /etc/apt/sources.list.d/debian.sources \
- && printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/%s bullseye main\ndeb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/%s bullseye-security main\n' \
+ && printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/%s bookworm main\ndeb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/%s bookworm-security main\n' \
         "$DEBIAN_SNAPSHOT" "$DEBIAN_SNAPSHOT" > /etc/apt/sources.list \
  && apt-get -o Acquire::Retries=5 update \
  && apt-get install -y --no-install-recommends \
@@ -77,7 +76,7 @@ ENV SOURCE_DATE_EPOCH=1700000000 \
 COPY packaging/appimage/bundle_qt.py /tmp/
 RUN --network=none \
     cd /AppDir/usr/python \
- && ./bin/python3 /tmp/bundle_qt.py "$PWD/lib/python3.12/site-packages" 2.31 \
+ && ./bin/python3 /tmp/bundle_qt.py "$PWD/lib/python3.12/site-packages" 2.34 \
  && rm -rf include share lib/pkgconfig lib/tcl* lib/tk* lib/itcl* \
         lib/thread* lib/libtcl* lib/libtk* \
  && cd lib/python3.12 \
@@ -109,9 +108,9 @@ RUN --network=none \
         --invalidation-mode unchecked-hash -s /AppDir -p / \
         /AppDir/usr/python/lib/python3.12 /AppDir/usr/lib/s3duck; \
     mkdir /out; \
+    # Every timestamp in it is SOURCE_DATE_EPOCH, which mksquashfs reads.
     mksquashfs /AppDir /tmp/app.squashfs -root-owned -noappend -quiet \
-        -no-progress -comp zstd -Xcompression-level 19 -b 256K \
-        -all-time "$SOURCE_DATE_EPOCH"; \
+        -no-progress -comp zstd -Xcompression-level 19 -b 256K; \
     cat /runtime /tmp/app.squashfs \
         > "/out/s3duck-${version}-x86_64.AppImage"; \
     chmod 755 /out/*.AppImage

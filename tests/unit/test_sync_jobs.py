@@ -26,6 +26,7 @@ from tests.support import (
 )
 from ui.dialogs.compare import SyncDialog
 from ui.dialogs.sync_jobs import SyncJobsDialog
+from ui.window import two_way
 
 YES, NO = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
 
@@ -277,6 +278,21 @@ class RunJobTests(unittest.TestCase):
         self.assertEqual(self._run("run", "photos")[0], EXIT_OK)
         self.assertEqual(self.server.store, {})
         self.assertEqual(os.listdir(self.local), ["x.tmp"])
+
+    def test_a_two_way_run_with_nothing_to_do_lists_once(self):
+        """A pass that moved nothing has just seen what it would record."""
+        self._two_way()
+        before = self._states()
+        with patch("ui.window.two_way.remote_digest_tree",
+                   wraps=two_way.remote_digest_tree) as listed:
+            self.assertEqual(self._run("run", "photos")[0], EXIT_OK)
+            self.assertEqual(listed.call_count, 1)
+            self._write("new", b"n")
+            self.assertEqual(self._run("run", "photos")[0], EXIT_OK)
+            self.assertEqual(listed.call_count, 3)
+        self.assertEqual([sorted(s) for s in before], [["mine", "theirs"]])
+        self.assertEqual([sorted(s) for s in self._states()],
+                         [["mine", "new", "theirs"]])
 
     def test_two_way_dry_run_changes_and_records_nothing(self):
         self._save(self._here(direction="both"))
