@@ -5,8 +5,8 @@ import os
 from PyQt6.QtCore import QFileSystemWatcher, QThread, QTimer
 from PyQt6.QtWidgets import QDialog
 from core.sync_plan import (
-    build_exclude_matcher, build_sync_plan, local_delete_guard,
-    make_sync_check,
+    build_exclude_matcher, build_sync_plan, describe_links,
+    leave_linked_alone, links_to_report, local_delete_guard, make_sync_check,
 )
 from ui.dialogs.compare import WatchFolderDialog
 from utils import (
@@ -50,9 +50,13 @@ def plan_watch_pass(local, remote, config, direction, content_check=None):
         delete_extra=bool(config.get("delete_extra")), exclude=exclude,
         content_check=content_check)
     excluded = build_exclude_matcher(exclude)
+    linked = []
+    if direction != "download":
+        linked = links_to_report(local, excluded)
+        excluded = leave_linked_alone(excluded, local)
     destination = local if direction == "download" else remote
     managed = sum(1 for rel in destination if not excluded(rel))
-    return {"plan": plan, "local_count": managed}
+    return {"plan": plan, "local_count": managed, "linked": linked}
 
 
 def _recreatable_download_root(local_root, direction) -> bool:
@@ -185,9 +189,11 @@ class WatchMixin:
     def start_watch(self, config):
         """Begin the interval mirror described by *config*."""
         self._watch = dict(config)
+        self._watch_linked = []
         if self._watch_thread is None:
             self._watch_scan_config = dict(config)
         self._watch_problem = ""
+        self._watch_linked = []
         self._forget_clean_watch_pass()
         self._stop_watch_events()
         if self._watch_timer is None:
@@ -401,6 +407,12 @@ class WatchMixin:
             self._watch_quiet_passes = getattr(
                 self, "_watch_quiet_passes", 0) + 1
             return
+        linked = result.get("linked") or []
+        if linked != getattr(self, "_watch_linked", []):
+            # Once, not on every pass of a watch that runs for days.
+            self._watch_linked = linked
+            if linked:
+                self.log(f"watch: {describe_links(linked)}")
         actions = [entry for entry in (result.get("plan") or [])
                    if entry.get("action") != "skip"]
         if not actions:

@@ -30,6 +30,7 @@ from PyQt6.QtWidgets import (
 
 from settings import SettingsWindow
 from ui.dialogs.mfa import unlock_session
+from core.sync_jobs import SETTING as SYNC_JOBS, read_jobs, write_jobs
 from core.profile import EXTRA_FIELDS, ProfileSettings, extra_fields
 from utils import (
     str_to_bool, center_on_screen, export_profile_bundle,
@@ -788,12 +789,22 @@ class Profiles(QDialog):
             if old in data:
                 data[new] = data.pop(old)
                 self._save_json(key, data)
+        jobs = read_jobs(SettingsStore(self.settings, old))
+        if jobs and new != old:
+            write_jobs(SettingsStore(self.settings, new), jobs)
+            self._forget_sync_jobs(old)
 
     def _forget_profile_state(self, name):
         for key in ("profile_probes", "profile_last_used"):
             data = self._load_json(key)
             if data.pop(name, None) is not None:
                 self._save_json(key, data)
+        self._forget_sync_jobs(name)
+
+    def _forget_sync_jobs(self, name):
+        # A later profile of the same name must not inherit jobs that delete.
+        store = SettingsStore(self.settings, name)
+        store.remove(store.profile_key(SYNC_JOBS))
 
     def move_selected(self, delta):
         """Move the selected profile up or down; the order is what is saved."""

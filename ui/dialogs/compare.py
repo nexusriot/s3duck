@@ -6,15 +6,18 @@ import threading
 from PyQt6.QtCore import QThread
 from PyQt6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-    QFileDialog, QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+    QFileDialog, QFormLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
+    QLineEdit,
     QMessageBox, QPushButton, QRadioButton, QTableWidget, QTableWidgetItem,
     QVBoxLayout,
 )
 from core.naming import _human_bytes
 from core.request_meter import format_counts, predict_plan_requests
+from core.sync_jobs import clean_job_name, find_job, make_job
 from core.sync_plan import (
     LOCAL_DELETE_FLOOR, LOCAL_DELETE_RATIO, build_compare_plan,
-    build_sync_plan, make_content_check, make_sync_check, split_exclude_text,
+    build_sync_plan, describe_links, links_to_report, make_content_check,
+    make_sync_check, split_exclude_text,
     summarize_compare_plan, summarize_sync_plan,
 )
 from core.two_way import CONFLICT, resolve_conflict
@@ -515,11 +518,12 @@ class SyncDialog(DialogDismissMixin, QDialog):
     """Compare a local folder with the current prefix, show a dry-run plan,
     then execute it through the transfer queue."""
 
-    def __init__(self, parent, main_window, model, prefix):
+    def __init__(self, parent, main_window, model, prefix, job=None):
         super().__init__(parent)
         self._mw = main_window
         self._model = model
         self._prefix = prefix or ""
+        self._job_name = job["name"] if job else ""
         self._actions = []
         self._thread = None
         self._worker = None
@@ -605,6 +609,13 @@ class SyncDialog(DialogDismissMixin, QDialog):
         row.addWidget(self._btn_keep_local)
         row.addWidget(self._btn_keep_remote)
         row.addStretch(1)
+        self._btn_save_job = QPushButton("Save as job…")
+        self._btn_save_job.setToolTip(
+            "Keep this folder, prefix, direction and these options under a "
+            "name, to run again from Tools → Saved sync jobs… or with "
+            "s3duck-cli run")
+        self._btn_save_job.clicked.connect(self._save_job)
+        row.addWidget(self._btn_save_job)
         row.addWidget(close_btn)
 
         lay = QVBoxLayout(self)
@@ -631,6 +642,45 @@ class SyncDialog(DialogDismissMixin, QDialog):
         self._delete_extra.toggled.connect(self.invalidate_plan)
         self._checksum.toggled.connect(self.invalidate_plan)
         self._exclude.textChanged.connect(self.invalidate_plan)
+        if job:
+            self._fill_from(job)
+
+    def _fill_from(self, job):
+        self._local.setText(job["local"])
+        self._exclude.setText(job["exclude"])
+        self._delete_extra.setChecked(job["delete"])
+        self._checksum.setChecked(job["checksum"])
+        {"upload": self._up, "download": self._down,
+         "both": self._both}[job["direction"]].setChecked(True)
+
+    def start_preview(self):
+        self._preview()
+
+    def _save_job(self):
+        """Keep the form under a name. The plan is not part of it: a job
+        compares both sides afresh each time it runs."""
+        local = self._local.text().strip()
+        if not local or not os.path.isdir(local):
+            self._info.setText("Pick an existing local folder first.")
+            return
+        name, ok = QInputDialog.getText(
+            self, "Save sync job", "Name:", text=self._job_name)
+        name = clean_job_name(name)
+        if not ok or not name:
+            return
+        if find_job(self._mw.load_sync_jobs(), name) and QMessageBox.question(
+                self, "Save sync job",
+                f"Replace the saved job “{name}”? A scheduled command that "
+                "runs it will use the new settings.",
+                ) != QMessageBox.StandardButton.Yes:
+            return
+        self._mw.save_sync_job(make_job(
+            name, bucket=self._model.bucket, prefix=self._prefix, local=local,
+            direction=self.direction(), exclude=self._exclude.text(),
+            delete=self._delete_extra.isChecked(),
+            checksum=self._checksum.isChecked()))
+        self._job_name = name
+        self._btn_save_job.setText("Saved ✓")
 
     def inputs(self) -> tuple:
         """Everything a plan depends on, as it stands in the form now.
@@ -645,6 +695,7 @@ class SyncDialog(DialogDismissMixin, QDialog):
 
     def invalidate_plan(self, *_args):
         """Drop the reviewed plan once any input it was built from changes."""
+        self._btn_save_job.setText("Save as job…")
         if self._plan_inputs is None and not self._actions:
             return
         self._actions = []
@@ -725,7 +776,8 @@ class SyncDialog(DialogDismissMixin, QDialog):
         cancel = threading.Event()
         self._cancel = cancel
 
-        state_file = (self._mw.two_way_state_file(local_dir, prefix)
+        state_file = (self._mw.two_way_state_file(
+                          local_dir, prefix, self._model.bucket)
                       if direction == "both" else "")
 
         def _scan(_w):
@@ -755,12 +807,15 @@ class SyncDialog(DialogDismissMixin, QDialog):
             # The folder walk and the listing do not wait on each other.
             run_parallel(("remote", "local"), _read, 2)
             local, remote = trees["local"], trees["remote"]
-            return build_sync_plan(local, remote, direction=direction,
+            plan = build_sync_plan(local, remote, direction=direction,
                                    delete_extra=delete_extra, exclude=exclude,
                                    checksum=checksum,
                                    content_check=make_sync_check(
                                        local_dir, clone, prefix,
                                        cancel=cancel))
+            return {"plan": plan,
+                    "linked": links_to_report(local, exclude)
+                    if direction == "upload" else []}
 
         self._thread = QThread(self)
         self._worker = FuncWorker(_scan)
@@ -786,8 +841,9 @@ class SyncDialog(DialogDismissMixin, QDialog):
         if exc is not None:
             self._info.setText(f"Could not build a plan: {exc}")
             return
-        skipped = []
+        skipped, self._linked = [], []
         if isinstance(result, dict):
+            self._linked = result.get("linked") or []
             self._two_way_state = result.get("state") or {}
             skipped = result.get("skipped") or []
             result = result.get("plan")
@@ -825,6 +881,8 @@ class SyncDialog(DialogDismissMixin, QDialog):
         if getattr(self, "_skipped_keys", None):
             text += (f"\n{len(self._skipped_keys)} object(s) skipped: their "
                      "key has no single local name (e.g. a double slash).")
+        if getattr(self, "_linked", None):
+            text += f"\n{describe_links(self._linked)}"
         self._info.setText(text)
         self._btn_run.setEnabled(bool(self.actionable()))
 

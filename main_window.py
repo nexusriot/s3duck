@@ -63,6 +63,7 @@ from ui.window.tabs import TabsMixin
 from ui.window.thumbnails import ThumbnailMixin
 from ui.window.transfers import TransferQueueMixin
 from ui.window.trash import TrashMixin
+from ui.window.sync_jobs import SyncJobsMixin
 from ui.window.two_way import TwoWaySyncMixin
 from ui.window.usage import UsageMixin
 from ui.window.vault import VaultWindowMixin
@@ -183,6 +184,7 @@ class MainWindow(
     VersionBrowserMixin,
     ExternalEditMixin,
     TwoWaySyncMixin,
+    SyncJobsMixin,
     ThumbnailMixin,
     PointInTimeMixin,
     VaultWindowMixin,
@@ -970,6 +972,11 @@ class MainWindow(
         act_incomplete.triggered.connect(lambda: self.show_incomplete_uploads())
         act_sync = menu.addAction("Sync with local folder…")
         act_sync.triggered.connect(lambda: self.open_sync())
+        self.actSyncJobs = menu.addAction("Saved sync jobs…")
+        self.actSyncJobs.setToolTip(
+            "Syncs saved under a name in the Sync dialog; s3duck-cli run "
+            "runs the same ones from cron")
+        self.actSyncJobs.triggered.connect(lambda: self.open_sync_jobs())
         self.actSyncProfile = menu.addAction("Sync to another profile…")
         self.actSyncProfile.triggered.connect(lambda: self.sync_to_profile())
         self.actDualPane = menu.addAction("Dual pane (F3)")

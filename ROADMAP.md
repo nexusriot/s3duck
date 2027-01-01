@@ -24,18 +24,13 @@ queue that survives a restart, and audio/video preview.
 
 Found in the deep review round and left for a decision rather than fixed:
 
-- **A strict local scan skips symlinked folders silently** — a sync with
-  "delete extras" then plans deletes for whatever sits under that folder's
-  name in the bucket (put there earlier by a tool that follows links).
-  Raising, following the link, or keeping the planner off that prefix are
-  all behaviour changes worth deciding deliberately (`utils.scan_local_tree`).
 - **Server text is shown as rich text** — an error message or imported
   profile name containing markup is rendered by `QMessageBox` and tooltips;
   dialogs that show service text should set `PlainText`.
 - **Keyring mode mints a second key when the entry is missing** instead of
   refusing while profiles encrypted under the first still exist.
-- **Watch and two-way sync bind their clone by bucket name only**, without
-  resetting the endpoint the way `_worker_model_for` does (unverified).
+- **Watch binds its clone by bucket name only**, without resetting the
+  endpoint the way `_worker_model_for` does (unverified).
 - **A public URL omits the bucket** when the bucket's name equals any label
   of the endpoint host (`minio` at `minio.local`), and a policy template
   for prefix `public` also covers `public-internal/`.

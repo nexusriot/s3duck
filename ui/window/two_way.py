@@ -2,7 +2,7 @@
 
 import os
 from PyQt6.QtCore import QThread
-from core.sync_plan import local_form
+from core.sync_plan import links_to_report, local_form
 from core.two_way import (
     CONFLICT, build_state, load_state, md5_matches, plan_two_way, save_state,
     state_path,
@@ -46,7 +46,30 @@ def plan_two_way_pass(model, local_dir, prefix, state_file, exclude=None,
 
     plan = plan_two_way(local, remote, state, exclude=exclude,
                         identical=identical)
-    return {"plan": plan, "state": state, "skipped": skipped}
+    return {"plan": plan, "state": state, "skipped": skipped,
+            "linked": links_to_report(local, exclude)}
+
+
+def default_state_dir() -> str:
+    return os.path.join(
+        os.path.expanduser("~"), ".config", "s3duck", "two_way")
+
+
+def record_two_way_pass(model, local_dir, prefix, bucket, state_file,
+                        keep_old, old_state, tracked=None) -> int:
+    """Rescan both sides and write what they agree on; how many paths."""
+    local = scan_local_tree(local_dir, strict=True)
+    remote, _skipped = remote_digest_tree(model, prefix)
+    keep_old = set(keep_old) & (set(local) | set(remote))
+    if tracked is not None:
+        # Excluded paths and files that appeared after the preview
+        # have not been compared or transferred by this run.
+        local = {rel: value for rel, value in local.items() if rel in tracked}
+        remote = {rel: value for rel, value in remote.items() if rel in tracked}
+    paths = build_state(local, remote, keep_old=keep_old, old_state=old_state)
+    save_state(state_file, paths, meta={
+        "bucket": bucket, "prefix": prefix, "local": local_dir})
+    return len(paths)
 
 
 class TwoWaySyncMixin:
@@ -54,8 +77,7 @@ class TwoWaySyncMixin:
 
     def two_way_state_dir(self) -> str:
         override = getattr(self, "TWO_WAY_STATE_DIR", "")
-        return override or os.path.join(
-            os.path.expanduser("~"), ".config", "s3duck", "two_way")
+        return override or default_state_dir()
 
     def two_way_state_file(self, local_dir, prefix, bucket=None) -> str:
         return state_path(self.two_way_state_dir(),
@@ -98,23 +120,12 @@ class TwoWaySyncMixin:
     def _record_two_way_state(self, local_dir, prefix, bucket, state_file,
                               conflicts, old_state, tracked=None):
         """Rescan both sides off the UI thread and write what they agree on."""
-        clone = self.data_model.clone_for_worker()
-        clone.bucket = bucket
+        clone = self.model_for_bucket(bucket)
 
         def _scan(_w):
-            local = scan_local_tree(local_dir, strict=True)
-            remote, _skipped = remote_digest_tree(clone, prefix)
-            keep_old = set(conflicts) & (set(local) | set(remote))
-            if tracked is not None:
-                # Excluded paths and files that appeared after the preview
-                # have not been compared or transferred by this run.
-                local = {rel: value for rel, value in local.items() if rel in tracked}
-                remote = {rel: value for rel, value in remote.items() if rel in tracked}
-            paths = build_state(local, remote, keep_old=keep_old,
-                                old_state=old_state)
-            save_state(state_file, paths, meta={
-                "bucket": bucket, "prefix": prefix, "local": local_dir})
-            return len(paths)
+            return record_two_way_pass(
+                clone, local_dir, prefix, bucket, state_file, conflicts,
+                old_state, tracked=tracked)
 
         thread = QThread(self)
         worker = FuncWorker(_scan)

@@ -148,6 +148,49 @@ def local_form(rel) -> str:
     return posixpath.normpath(text) if text else ""
 
 
+class LocalTree(dict):
+    """
+    A scan of a local folder, and the symlinked folders it did not enter.
+
+    Without ``linked`` a folder behind a link looks like one that is gone,
+    and a sync with delete on removed its copy from the bucket. The planners
+    read it themselves, so no caller can forget to.
+    """
+
+    def __init__(self, entries=(), linked=()):
+        super().__init__(entries)
+        self.linked = sorted(linked)
+
+
+def leave_linked_alone(excluded, tree):
+    """``excluded(rel)`` that also covers what *tree* could not see."""
+    linked = set(getattr(tree, "linked", ()))
+    if not linked:
+        return excluded
+
+    def _match(rel):
+        # Each folder above it, and the path itself: an object may be stored
+        # under the link's own name.
+        parts = str(rel or "").strip("/").split("/")
+        return excluded(rel) or any(
+            "/".join(parts[:end]) in linked
+            for end in range(1, len(parts) + 1))
+
+    return _match
+
+
+def links_to_report(tree, exclude=None) -> list:
+    """The symlinked folders of *tree* the user has not excluded anyway."""
+    excluded = exclude if callable(exclude) else build_exclude_matcher(exclude)
+    return [rel for rel in getattr(tree, "linked", ()) if not excluded(rel)]
+
+
+def describe_links(linked) -> str:
+    more = f" and {len(linked) - 5} more" if len(linked) > 5 else ""
+    return (f"{len(linked)} symlinked folder(s) not synced, and left alone "
+            f"in the bucket: {', '.join(linked[:5])}{more}")
+
+
 def build_sync_plan(local_entries, remote_entries, *, direction,
                     delete_extra=False, tolerance=SYNC_MTIME_TOLERANCE_SEC,
                     exclude=None, content_check=None, checksum=False):
@@ -181,6 +224,7 @@ def build_sync_plan(local_entries, remote_entries, *, direction,
     if direction == "upload":
         source, dest = local_entries, remote_entries
         transfer, delete_action = "upload", "delete_remote"
+        is_excluded = leave_linked_alone(is_excluded, local_entries)
     else:
         source, dest = remote_entries, local_entries
         transfer, delete_action = "download", "delete_local"

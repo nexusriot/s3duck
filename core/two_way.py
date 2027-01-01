@@ -22,7 +22,9 @@ import hashlib
 import json
 import os
 
-from core.sync_plan import SYNC_MTIME_TOLERANCE_SEC, build_exclude_matcher
+from core.sync_plan import (
+    SYNC_MTIME_TOLERANCE_SEC, build_exclude_matcher, leave_linked_alone,
+)
 
 UPLOAD, DOWNLOAD = "upload", "download"
 DELETE_LOCAL, DELETE_REMOTE = "delete_local", "delete_remote"
@@ -56,7 +58,9 @@ def plan_two_way(local, remote, state, *, exclude=None, identical=None,
     a conflict. Returns ``[{"action", "rel", "size", "reason"}]``.
     """
     state = state or {}
-    is_excluded = exclude if callable(exclude) else build_exclude_matcher(exclude)
+    is_excluded = leave_linked_alone(
+        exclude if callable(exclude) else build_exclude_matcher(exclude),
+        local)
     actions = []
     for rel in sorted(set(local) | set(remote) | set(state)):
         if is_excluded(rel):

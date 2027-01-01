@@ -44,6 +44,7 @@ from core.credentials import parse_expiry  # noqa: F401  (re-exported)
 from core.errors import (  # noqa: F401
     TRANSIENT_ERROR_CODES, TRANSIENT_HTTP_STATUS, is_transient_error)
 from core.local_files import is_transfer_scratch
+from core.sync_plan import LocalTree
 from settings_store import SettingsStore
 
 PROFILE_BUNDLE_VERSION = 1
@@ -1317,7 +1318,9 @@ def str_to_bool(s):
 def scan_local_tree(root, *, strict=False) -> dict:
     """
     Map every file under *root* to ``{relative_posix_path: (size, mtime)}``
-    for sync comparison. Symlinked directories are skipped.
+    for sync comparison. Symlinked directories are not entered; the result
+    names them in ``linked`` (core.sync_plan.LocalTree), so that a sync can
+    tell "not looked at" from "gone".
 
     Lenient by default: a missing root reads as empty and unreadable entries
     are skipped. ``strict`` is for a caller that will DELETE whatever the scan
@@ -1327,7 +1330,7 @@ def scan_local_tree(root, *, strict=False) -> dict:
     OSError instead of quietly shrinking the tree. (A file that vanished
     between the listing and the stat is genuinely gone and stays skipped.)
     """
-    out = {}
+    out = LocalTree()
     root = os.path.abspath(root or "")
     if not os.path.isdir(root):
         if strict:
@@ -1340,8 +1343,15 @@ def scan_local_tree(root, *, strict=False) -> dict:
 
     for dirpath, dirnames, filenames in os.walk(
             root, onerror=_walk_failed if strict else None):
-        dirnames[:] = [d for d in dirnames
-                       if not os.path.islink(os.path.join(dirpath, d))]
+        entered = []
+        for name in dirnames:
+            full = os.path.join(dirpath, name)
+            if os.path.islink(full):
+                out.linked.append(
+                    os.path.relpath(full, root).replace(os.sep, "/"))
+            else:
+                entered.append(name)
+        dirnames[:] = entered
         for filename in filenames:
             if is_transfer_scratch(filename):
                 continue    # an interrupted download's partial, not a file
@@ -1361,6 +1371,7 @@ def scan_local_tree(root, *, strict=False) -> dict:
                 continue
             rel = os.path.relpath(full, root).replace(os.sep, "/")
             out[rel] = (int(stat.st_size), float(stat.st_mtime))
+    out.linked.sort()
     return out
 
 

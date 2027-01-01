@@ -136,6 +136,8 @@ s3duck-cli --profile NAME sync ~/photos s3://bucket/photos/ --dry-run
 s3duck-cli --profile NAME cp 's3://bucket/logs/*.gz' ./logs/
 s3duck-cli --profile NAME mv -r ./outbox s3://bucket/inbox/
 s3duck-cli --profile NAME sync s3://bucket/photos/ s3://backup/photos/ --delete
+s3duck-cli --profile NAME jobs
+s3duck-cli --profile NAME run photos --dry-run
 s3duck-cli --profile NAME rm -r s3://bucket/tmp/ --dry-run
 s3duck-cli --profile NAME du --breakdown s3://bucket/photos/
 s3duck-cli --profile NAME presign s3://bucket/report.pdf --expires 12h
@@ -153,6 +155,8 @@ s3duck-cli --profile NAME restore -r s3://bucket/archive/ --days 3 --tier Bulk
 | `cp [-r] SOURCE… DESTINATION` | Copy local files up, objects down, or objects to another `s3://` location (server-side) |
 | `mv [-r] SOURCE… DESTINATION` | The same, then delete each source whose copy succeeded |
 | `sync SOURCE DESTINATION` | Make the destination match the source: local ↔ `s3://`, or `s3://` → `s3://` (server-side) |
+| `jobs` | List the profile's [saved sync jobs](#saved-sync-jobs) |
+| `run NAME [--dry-run] [--force]` | Run a saved sync job |
 | `rm [-r] s3://…` | Delete objects. Asks first; with no terminal to ask on it refuses without `--force` |
 | `du [--breakdown] [--bytes] s3://…` | Size and object count under a prefix, optionally per top-level folder |
 | `presign s3://bucket/key [--expires TIME]` | Print a temporary download link (default 1h, at most 7d) |
@@ -166,6 +170,31 @@ A saved profile brings the app's [Transfer settings](#transfer-settings)
 with it: files at once, connections per file, part size and multipart
 threshold, storage class, encryption, checksum, upload rules, Content-Type
 table, bandwidth limit, resumable uploads and download verification.
+
+<a id="saved-sync-jobs"></a>
+**Saved sync jobs.** Set a sync up in the app (`Ctrl+E`), preview it, and press
+**Save as job…**. The job keeps the folder, bucket and prefix, direction,
+excludes, *delete extras* and *compare contents*. Tools → **Saved sync jobs…**
+previews one again, deletes it, or copies the command that runs it:
+
+```
+0 2 * * *  s3duck-cli --profile backup run photos
+```
+
+- Jobs belong to a profile. They follow it when it is renamed (update your
+  crontab then) and are deleted with it. Profile exports leave them out.
+- What is saved is the settings, not the plan: each run compares both sides
+  again and does not ask before deleting. As with `sync --delete`, a run that
+  would delete an unusually large share of a side is refused without `--force`.
+- A two-way job uses the same history as the window. Conflicts are left alone
+  and printed, and the run exits with status 1 until they are resolved in the
+  app.
+- In a crontab `%` is special: write it as `\%` in a job or profile name.
+
+**Symlinks.** A sync sends the file a symlink points to, but does not enter a
+symlinked *folder*. It names each one it skipped, and leaves whatever the
+bucket holds under that name alone, `--delete` included. Exclude the folder to
+silence the message.
 
 **Wildcards.** `*` and `?` in an `s3://` source match within the key, and
 `*` also crosses `/`: `s3://bucket/logs/*.gz` takes `logs/a.gz` and

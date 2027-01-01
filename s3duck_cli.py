@@ -8,6 +8,10 @@ folder at 02:00 with the same rules a Sync dialog applies by hand::
 
     0 2 * * *  s3duck-cli --profile backup sync ~/photos s3://archive/photos/
 
+or repeat a sync that was previewed and saved in the window::
+
+    0 2 * * *  s3duck-cli --profile backup run photos
+
 A saved profile brings the app's Transfer settings with it (parallelism,
 part size, storage class, encryption, upload rules, bandwidth limit,
 download verification), so a file sent from cron lands the way the same
@@ -21,6 +25,7 @@ failed, 2 for a usage error.
 """
 
 import argparse
+import copy
 import fnmatch
 import getpass
 import glob
@@ -46,18 +51,26 @@ from core.objects import (
     NEVER_ARCHIVED_CLASSES, parse_restore_status, restore_refusal_is_a_skip,
 )
 from core.parts import upload_part_size
+from core.sync_jobs import (
+    BOTH, UPLOAD, find_job, job_options, job_remote, read_jobs,
+)
 from core.sync_plan import (
     LOCAL_DELETE_FLOOR, LOCAL_DELETE_RATIO,
-    build_sync_plan, compare_listed_etags, listed_etag, local_delete_guard,
-    local_form, make_sync_check, summarize_sync_plan,
+    build_sync_plan, compare_listed_etags, leave_linked_alone,
+    links_to_report, listed_etag, local_delete_guard, local_form,
+    make_sync_check, split_exclude_text, summarize_sync_plan,
 )
-from core.transfer_filter import build_filter
+from core.transfer_filter import EXCLUDE, build_filter
 from core.transfer_settings import (
     apply_transfer_settings, rate_limit_now, read_transfer_settings,
 )
+from core.two_way import CONFLICT, state_path
 from model import FSObjectType, Model, run_parallel, safe_local_path
 from profile_switcher import decrypt_profile, load_profiles
 from settings_store import SettingsStore
+from ui.window.two_way import (
+    default_state_dir, plan_two_way_pass, record_two_way_pass,
+)
 from utils import (
     CredentialError, CredentialStore, credential_mint, restrict_config_dir,
     run_credential_process, scan_local_tree,
@@ -318,6 +331,25 @@ def build_parser() -> argparse.ArgumentParser:
                            "ETag cannot be reproduced (SSE-KMS, a multipart "
                            "upload of unknown part size) is transferred")
     _add_filters(sync)
+
+    sub.add_parser(
+        "jobs", help="list the profile's saved sync jobs",
+        description="List the sync jobs saved in the app for --profile "
+                    "(Sync dialog > Save as job).")
+
+    run = sub.add_parser(
+        "run", help="run a sync job saved in the app",
+        description="Run a sync job saved in the app for --profile, with "
+                    "the folder, prefix, direction, excludes and delete "
+                    "setting it was saved with. A two-way job leaves "
+                    "conflicts alone and then exits with status 1.")
+    run.add_argument("name", help="the job's name, as `jobs` prints it")
+    run.add_argument("--dry-run", action="store_true",
+                     help="print the plan and change nothing")
+    run.add_argument("--force", action="store_true",
+                     help="allow a run that deletes more than "
+                          f"{LOCAL_DELETE_FLOOR} files and "
+                          f"{int(LOCAL_DELETE_RATIO * 100)}%% of a side")
 
     cat = sub.add_parser(
         "cat", help="write objects to standard output",
@@ -1167,6 +1199,19 @@ class Cli:
             print(url, file=self.out)
         return EXIT_OK
 
+    def _leave_links(self, local, tree):
+        """Name the symlinked folders a sync leaves out, and keep what the
+        bucket holds under them out of the delete guard's count too."""
+        for rel in links_to_report(tree, self._excluded):
+            self._report_link(local, rel)
+        self._excluded = leave_linked_alone(self._excluded, tree)
+
+    def _report_link(self, local, rel):
+        why = "symlinked folder: not synced, and left alone in the bucket"
+        path = os.path.join(local, *rel.split("/"))
+        self.warn(f"skipped {path} ({why})\n")
+        self.result("sync", "skipped", why, source=path)
+
     def _by_content(self, model, local, local_tree, remote_tree, upward):
         """
         The two trees as the planner wants them, with --checksum's verdict
@@ -1183,7 +1228,7 @@ class Cli:
         """
         chunks = {int(getattr(model, "multipart_chunksize_bytes", 0) or 0),
                   *_COMMON_PART_SIZES}
-        local_out = dict(local_tree)
+        local_out = copy.copy(local_tree)    # with the links it names
         remote_out = {rel: tuple(entry[:2])
                       for rel, entry in remote_tree.items()}
         for rel, entry in remote_tree.items():
@@ -1218,32 +1263,42 @@ class Cli:
         *where* turns an action into the places a --json result names.
         """
         actions = [a for a in plan if a.get("action") != "skip"]
-        if self.args.delete and not self.args.dry_run and not self.args.force:
-            # The same refusal the window's unattended watch makes: a typo'd
-            # prefix, an emptied bucket or an unmounted folder makes every
-            # destination file an "extra", and cron would delete them all.
-            managed = sum(1 for rel in destination if not self._excluded(rel))
-            allowed, deletes = local_delete_guard(
-                actions, managed, action=delete_action)
-            if not allowed:
-                raise CliError(
-                    f"refusing to delete {deletes} of {managed} file(s) at "
-                    "the destination in one run; check the paths with "
-                    "--dry-run, then pass --force if that is really meant")
-        summary = ", ".join(f"{count} {name}" for name, count in
-                            sorted(summarize_sync_plan(plan).items()) if count)
+        if self.args.delete:
+            self._guard_deletes(actions, destination, delete_action)
         if self.args.dry_run or not actions:
-            for action in actions:
-                if self.json:
-                    self.result(action["action"], "planned", **where(action))
-                else:
-                    print(f"{action['action']}\t{action['rel']}",
-                          file=self.out)
-            self.say(f"{'dry run: ' if self.args.dry_run else ''}"
-                     f"{len(actions)} change(s); {summary}")
-            self.summary(len(actions))
+            self._print_plan(plan, actions, where)
             return None
         return actions
+
+    def _guard_deletes(self, actions, tree, delete_action):
+        """
+        The same refusal the window's unattended watch makes: a typo'd
+        prefix, an emptied bucket or an unmounted folder makes every file in
+        *tree* an "extra", and cron would delete them all.
+        """
+        if self.args.dry_run or self.args.force:
+            return
+        managed = sum(1 for rel in tree if not self._excluded(rel))
+        allowed, deletes = local_delete_guard(
+            actions, managed, action=delete_action)
+        if not allowed:
+            raise CliError(
+                f"refusing to delete {deletes} of {managed} file(s) at "
+                "the destination in one run; check the paths with "
+                "--dry-run, then pass --force if that is really meant")
+
+    def _print_plan(self, plan, actions, where, **counts):
+        """What a run that changes nothing would have done."""
+        summary = ", ".join(f"{count} {name}" for name, count in
+                            sorted(summarize_sync_plan(plan).items()) if count)
+        for action in actions:
+            if self.json:
+                self.result(action["action"], "planned", **where(action))
+            else:
+                print(f"{action['action']}\t{action['rel']}", file=self.out)
+        self.say(f"{'dry run: ' if self.args.dry_run else ''}"
+                 f"{len(actions)} change(s); {summary}")
+        self.summary(len(actions), **counts)
 
     def cmd_sync(self):
         src, dst = self.args.source, self.args.destination
@@ -1255,11 +1310,17 @@ class Cli:
         upward = is_remote(dst)
         local = src if upward else dst
         bucket, prefix = remote(dst if upward else src)
+        return self._sync_local(local, bucket, prefix, upward)
+
+    def _sync_local(self, local, bucket, prefix, upward):
+        """A folder and a prefix, one way."""
         model = self.model(bucket)
         if upward or os.path.isdir(local):
             local_tree = scan_local_tree(local, strict=True)
         else:
             local_tree = {}
+        if upward:
+            self._leave_links(local, local_tree)
         remote_tree = model.list_tree(prefix, with_etag=True)
         content_check = None
         if self.args.checksum:
@@ -1277,23 +1338,40 @@ class Cli:
             delete_extra=self.args.delete, exclude=self._excluded,
             content_check=content_check)
 
-        def where(action):
-            rel = action["rel"]
-            there = f"s3://{bucket}/{prefix}{rel}"
-            here = os.path.join(local, *(rel if upward
-                                         else local_form(rel)).split("/"))
-            if action["action"] == "delete_remote":
-                return {"location": there}
-            if action["action"] == "delete_local":
-                return {"location": here}
-            return {"source": here if upward else there,
-                    "destination": there if upward else here}
-
+        where = self._local_places(local, bucket, prefix)
         actions = self._gate(plan, remote_tree if upward else local_tree,
                              "delete_remote" if upward else "delete_local",
                              where)
         if actions is None:
             return EXIT_OK
+        failed = self._apply_local(model, local, bucket, prefix, actions,
+                                   remote_tree, where)
+        self.say(f"{len(actions) - failed} of {len(actions)} change(s) done")
+        self.summary(len(actions), failed)
+        return EXIT_FAILED if failed else EXIT_OK
+
+    @staticmethod
+    def _local_places(local, bucket, prefix):
+        """``where(action)`` for a folder and a prefix (see _gate)."""
+        def where(action):
+            rel, kind = action["rel"], action["action"]
+            there = f"s3://{bucket}/{prefix}{rel}"
+            here = os.path.join(local, *(
+                local_form(rel) if kind in ("download", "delete_local")
+                else rel).split("/"))
+            if kind == "delete_remote":
+                return {"location": there}
+            if kind == "delete_local":
+                return {"location": here}
+            if kind == "download":
+                return {"source": there, "destination": here}
+            return {"source": here, "destination": there}
+
+        return where
+
+    def _apply_local(self, model, local, bucket, prefix, actions,
+                     remote_tree, where) -> int:
+        """Run a plan between a folder and a prefix; how many failed."""
         failed = 0
         failed_lock = threading.Lock()
         transfers = []
@@ -1349,9 +1427,100 @@ class Cli:
         failed += len(self._delete_batched(
             model, [prefix + rel for rel in remote_deletes],
             "delete_remote failed for", "delete_remote"))
-        self.say(f"{len(actions) - failed} of {len(actions)} change(s) done")
-        self.summary(len(actions), failed)
-        return EXIT_FAILED if failed else EXIT_OK
+        return failed
+
+    def _profile_jobs(self) -> list:
+        if not self.args.profile:
+            raise CliError("sync jobs are saved per profile: name one with "
+                           "--profile", EXIT_USAGE)
+        settings = open_settings(self.args.settings)
+        if not any(str(raw.get("name")) == self.args.profile
+                   for raw in load_profiles(settings)):
+            raise CliError(f"no profile named {self.args.profile!r}")
+        return read_jobs(SettingsStore(settings, self.args.profile))
+
+    def cmd_jobs(self):
+        for job in self._profile_jobs():
+            if self.json:
+                self.emit("job", **job)
+                continue
+            options = job_options(job)
+            print("\t".join([job["name"], job["direction"], job["local"],
+                             job_remote(job)]
+                            + ([f"[{', '.join(options)}]"] if options else [])),
+                  file=self.out)
+        return EXIT_OK
+
+    def cmd_run(self):
+        """A saved job, through the same code as `sync`."""
+        job = find_job(self._profile_jobs(), self.args.name)
+        if job is None:
+            raise CliError(f"profile {self.args.profile!r} has no sync job "
+                           f"named {self.args.name!r}; `jobs` lists them")
+        patterns = split_exclude_text(job["exclude"])
+        self._rules = [(EXCLUDE, pattern) for pattern in patterns]
+        self._excluded = build_filter(self._rules)
+        self.args.delete = job["delete"]
+        self.args.checksum = job["checksum"]
+        where = (job["local"], job["bucket"], job["prefix"])
+        if job["direction"] == BOTH:
+            return self._sync_two_way(*where, patterns)
+        return self._sync_local(*where, job["direction"] == UPLOAD)
+
+    def _sync_two_way(self, local, bucket, prefix, patterns):
+        """
+        One two-way pass, sharing its state file with the window.
+
+        A conflict is left alone and fails the run: with nobody to ask, the
+        exit status is how cron says that somebody has to look.
+        """
+        model = self.model(bucket)
+        state_file = state_path(default_state_dir(),
+                                model.profile_endpoint_url, bucket, prefix,
+                                local)
+        found = plan_two_way_pass(model, local, prefix, state_file,
+                                  exclude=patterns)
+        plan, state = found["plan"], found["state"]
+        for rel in found["skipped"]:
+            self.warn(f"skipped (no single local name): {rel}\n")
+        for rel in found["linked"]:
+            self._report_link(local, rel)
+        conflicts = [a for a in plan if a["action"] == CONFLICT]
+        actions = [a for a in plan if a["action"] not in (CONFLICT, "skip")]
+        where = self._local_places(local, bucket, prefix)
+        for side in ("delete_local", "delete_remote"):
+            # Every file a side still has or had is in the plan, by name.
+            self._guard_deletes(actions, [a["rel"] for a in plan], side)
+        for action in conflicts:
+            self.warn(f"conflict {action['rel']}: {action['reason']}\n")
+            self.result(CONFLICT, "conflict", action["reason"],
+                        **where(action))
+        if self.args.dry_run:
+            self._print_plan(plan, actions, where, conflicts=len(conflicts))
+            return EXIT_FAILED if conflicts else EXIT_OK
+        remote_tree = {a["rel"]: (a["size"],) for a in actions
+                       if a["action"] == "download"}
+        failed = self._apply_local(model, local, bucket, prefix, actions,
+                                   remote_tree, where)
+        self.say(f"{len(actions) - failed} of {len(actions)} change(s) done"
+                 + (f"; {len(conflicts)} conflict(s) left alone"
+                    if conflicts else ""))
+        recorded = True
+        if failed:
+            # As in the window: the old state still shows what was not sent.
+            self.warn("incomplete run; the previous two-way state is kept\n")
+        else:
+            tracked = {a["rel"] for a in plan}
+            keep = {a["rel"] for a in conflicts} | (set(state) - tracked)
+            try:
+                record_two_way_pass(model, local, prefix, bucket, state_file,
+                                    keep, state, tracked=tracked)
+            except Exception as exc:
+                recorded = False
+                self.warn(f"could not record the two-way state: {exc}\n")
+        self.summary(len(actions), failed, conflicts=len(conflicts))
+        return EXIT_OK if recorded and not failed and not conflicts \
+            else EXIT_FAILED
 
     def _sync_remote(self, src, dst):
         """s3:// to s3:// within the profile: copies made by the service."""
