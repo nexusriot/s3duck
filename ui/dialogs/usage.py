@@ -189,6 +189,7 @@ class BucketUsageDialog(QDialog):
     # Where the figures should come from, once there is a choice.
     scan_requested = pyqtSignal()
     report_requested = pyqtSignal()
+    history_requested = pyqtSignal(str, str)
 
     def __init__(self, bucket_name: str, prefix: str = "", parent=None):
         super().__init__(parent)
@@ -253,6 +254,12 @@ class BucketUsageDialog(QDialog):
         buttons.addWidget(self.scan_btn)
         buttons.addWidget(self.report_btn)
         buttons.addStretch(1)
+        self.history_btn = QPushButton("History…")
+        self.history_btn.setToolTip(
+            "Earlier counts of this location, and which folders grew")
+        self.history_btn.clicked.connect(
+            lambda: self.history_requested.emit(self._bucket, self._prefix))
+        buttons.addWidget(self.history_btn)
         buttons.addWidget(btn)
 
         layout = QVBoxLayout()

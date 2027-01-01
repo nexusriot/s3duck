@@ -4,6 +4,7 @@
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 from core.errors import TransferCancelled
 from core.naming import categorize_key
+from core.usage_history import DIRECT
 from model import Model as DataModel
 
 
@@ -35,6 +36,7 @@ class UsageWorker(QObject):
             by_top = {}
             by_class = {}
             largest = []
+            folders = {}
 
             pref = self.prefix or ""
             pref_len = len(pref)
@@ -68,6 +70,12 @@ class UsageWorker(QObject):
                 rel = key[pref_len:] if key.startswith(pref) else key
                 top = rel.split("/", 1)[0] if "/" in rel else "(files)"
                 by_top[top] = by_top.get(top, 0) + sz
+                # For the history: every folder, and under a name that a
+                # folder called "(files)" cannot share.
+                folder = folders.setdefault(
+                    top + "/" if "/" in rel else DIRECT, [0, 0])
+                folder[0] += sz
+                folder[1] += 1
 
                 largest.append((sz, rel))
                 if len(largest) > 200:      # keep the scan memory-bounded
@@ -80,6 +88,7 @@ class UsageWorker(QObject):
             self.finished.emit(self.bucket_name, self.prefix, {
                 "total": total, "count": count, "by_cat": by_cat,
                 "by_top": by_top, "by_class": by_class,
+                "folders": folders,
                 "largest": largest[:10],
                 "cost": (DataModel.estimate_storage_cost(by_class)
                          if self.data_model.is_aws_endpoint() else None),

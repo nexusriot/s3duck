@@ -29,5 +29,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 # a tile left by one run would answer the next one's fetch, and the suite
 # must not write into the user's real cache.
 os.environ.setdefault("S3DUCK_THUMB_CACHE_DIR", "")
+# Nor a usage history, for the same reason.
+os.environ.setdefault("S3DUCK_USAGE_DIR", "")
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

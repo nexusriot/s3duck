@@ -949,6 +949,7 @@ class _ScanModel:
     """A model that answers shared_prefix_scan from a list."""
 
     bucket = "bkt"
+    profile_endpoint_url = "http://s3.test"
 
     def __init__(self, rows, gate=None):
         self.rows = list(rows)

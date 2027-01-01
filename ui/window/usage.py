@@ -1,11 +1,16 @@
 """Asking what a bucket holds, and showing the answer."""
 
 import threading
+import time
 from PyQt6.QtCore import QModelIndex, QThread
 from PyQt6.QtWidgets import QMessageBox
+from core.usage_history import (
+    REPORT, SCAN, history_dir, make_snapshot, save_snapshot,
+)
 from model import FSObjectType, TransferCancelled
 from ui.constants import UP_ENTRY_LABEL
 from ui.dialogs.usage import BucketUsageDialog, SizeExplorerDialog
+from ui.dialogs.usage_history import UsageHistoryDialog
 from utils import release_worker_on_finish
 from workers.usage import UsageSourcesWorker, UsageWorker
 
@@ -22,6 +27,8 @@ class UsageMixin:
                 self.rescan_bucket_usage)
             self._bucket_usage_dialog.report_requested.connect(
                 self.usage_from_report)
+            self._bucket_usage_dialog.history_requested.connect(
+                self.open_usage_history)
         self._bucket_usage_dialog.set_calculating(bucket_name, prefix)
         self._bucket_usage_dialog.show()
         self._bucket_usage_dialog.raise_()
@@ -249,6 +256,7 @@ class UsageMixin:
         w = UsageWorker(self.data_model.clone_for_worker(), bucket_name, prefix,
                         cancel_event=cancel, stamp=self.prefix_scan_stamp(),
                         report=report)
+        endpoint = self.data_model.profile_endpoint_url
         source = ""
         if report is not None:
             source = (f"From the inventory report of "
@@ -282,6 +290,7 @@ class UsageMixin:
             by_top = dict(result.get("by_top", {}) or {})
 
             self.statusBar().showMessage("Usage calculated", 2000)
+            self._remember_usage(endpoint, bname, pref, result, report)
             if self._bucket_usage_dialog is not None:
                 self._bucket_usage_dialog.set_result(
                     bname, pref, total, by_cat, by_top,
@@ -310,6 +319,33 @@ class UsageMixin:
 
         # Calculations are explicit: changing the highlighted row must never
         # start a recursive bucket scan, even with the usage window open.
+
+    def _remember_usage(self, endpoint, bucket, prefix, result, report=None):
+        """Add a finished count to the location's history. A report goes in
+        under the day it describes. CloudWatch's totals are not kept: they
+        include old versions, and next to a scan would read as growth."""
+        directory = history_dir()
+        if not directory:
+            return
+        if report and not report.get("when"):
+            self.log("usage history: this report has no date, so not saved")
+            return
+        try:
+            at = report["when"].timestamp() if report else time.time()
+            save_snapshot(directory, endpoint, bucket, prefix, make_snapshot(
+                at, REPORT if report else SCAN, result["total"],
+                result["count"], result["folders"]))
+        except Exception as exc:
+            # The figures themselves are on the screen either way.
+            self.log(f"usage history was not saved: {exc}")
+
+    def open_usage_history(self, bucket=None, prefix=""):
+        """Chart earlier counts of a location; starts none itself."""
+        if bucket is None:
+            bucket, prefix = self._usage_target_from_selection()
+        UsageHistoryDialog(
+            self, history_dir(), self.data_model.profile_endpoint_url,
+            bucket, prefix).exec()
 
     def open_size_explorer(self):
         """Drill into the bucket by prefix, sized by what it holds."""

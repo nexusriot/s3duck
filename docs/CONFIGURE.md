@@ -158,7 +158,7 @@ s3duck-cli --profile NAME restore -r s3://bucket/archive/ --days 3 --tier Bulk
 | `jobs` | List the profile's [saved sync jobs](#saved-sync-jobs) |
 | `run NAME [--dry-run] [--force]` | Run a saved sync job |
 | `rm [-r] s3://…` | Delete objects. Asks first; with no terminal to ask on it refuses without `--force` |
-| `du [--breakdown] [--bytes] s3://…` | Size and object count under a prefix, optionally per top-level folder |
+| `du [--breakdown] [--bytes] [--save] s3://…` | Size and object count under a prefix, optionally per top-level folder |
 | `presign s3://bucket/key [--expires TIME]` | Print a temporary download link (default 1h, at most 7d) |
 | `cat s3://bucket/key…` | Write objects to standard output, unchanged |
 | `stat s3://bucket/key…` | Size, headers, metadata, checksum, encryption, lock and restore state |
@@ -195,6 +195,18 @@ previews one again, deletes it, or copies the command that runs it:
 symlinked *folder*. It names each one it skipped, and leaves whatever the
 bucket holds under that name alone, `--delete` included. Exclude the folder to
 silence the message.
+
+**Usage history.** `du --save` adds the figures to the history the app charts
+under Tools → **Usage history…**, so a crontab line can keep it growing:
+
+```
+0 3 * * 1  s3duck-cli --profile backup du --save s3://archive/
+```
+
+It lists the whole prefix, one request per thousand objects, and takes no
+wildcard or filter. Histories are files in `~/.config/s3duck/usage/`, which name
+the folders counted; `S3DUCK_USAGE_DIR` moves them, and set to nothing turns
+them off.
 
 **Wildcards.** `*` and `?` in an `s3://` source match within the key, and
 `*` also crosses `/`: `s3://bucket/logs/*.gz` takes `logs/a.gz` and

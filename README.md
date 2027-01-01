@@ -32,7 +32,8 @@ MinIO, Ceph, and others). Linux, macOS and Windows.
 - **Encrypted vault** — a prefix encrypted on your machine, names included, in
   rclone's `crypt` format
 - **Buckets** — lifecycle, CORS, policy, encryption, website, Block Public
-  Access, logging, usage reports with cost estimate, size explorer,
+  Access, logging, usage reports with cost estimate, a history that charts
+  which folders grew, size explorer,
   duplicate finder, lifecycle rule preview, access logs, inventory reports, S3 Batch Operations, incomplete
   upload cleanup
 - **Saved sync jobs** — set a sync up and preview it once, save it under a

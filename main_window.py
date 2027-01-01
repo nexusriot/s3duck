@@ -906,6 +906,9 @@ class MainWindow(
         menu.addSeparator()
         act_usage = menu.addAction("Bucket usage…")
         act_usage.triggered.connect(lambda: self.request_bucket_usage())
+        self.actUsageHistory = menu.addAction("Usage history…")
+        self.actUsageHistory.triggered.connect(
+            lambda: self.open_usage_history())
         self.actSizeExplorer = menu.addAction("Size explorer…")
         self.actSizeExplorer.triggered.connect(lambda: self.open_size_explorer())
         self.actInvalidateCdn = menu.addAction("Invalidate CDN cache…")

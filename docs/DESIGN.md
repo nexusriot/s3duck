@@ -134,6 +134,7 @@ The full feature list, with the details and the reasons behind them.
 - **Encrypted vault** (Tools → Encrypted vault…) — a prefix whose names and contents are encrypted on this machine in rclone's `crypt` format (scrypt, EME-AES-256 names, XSalsa20-Poly1305 bodies), so an rclone remote with the same password reads it and the other way round. Uploads stream, a download appears only once every block has authenticated, and a password or option that does not fit what is already there cannot write. The password is never stored, and a lost one cannot be recovered. Deleting is permanent and bypasses `.trash/`. Needs PyNaCl (optional)
 - **Access logs** (Tools → Access logs…) — the server access log records of the open bucket for a window of time, filtered by text, status and operation, and saved as CSV. Finds the files in the configured logging target, in the simple and both partitioned layouts, starting the listing at the window by the time in the file name. Reads at most 1,000 files, 64 MB and 50,000 names, and says so when a cap is reached
 - **Integrity manifest** (Tools → Export manifest…, then Tools → Verify against manifest…) — record what a prefix holds as a CSV, then later ask what has gone missing, been added, or changed. Both directions cost one listing, so it is affordable on a bucket you would never hash
+- **Usage history** (Tools → Usage history…, or History… in Bucket usage) — every usage scan is kept with the size of each folder directly under the place counted, and so is every inventory report read, under the report's own date. The view charts the total over time and, for any two counts (the newest and one a month older to begin with), lists which folders grew or shrank; choosing a folder charts it. Opening it starts no scan. `s3duck-cli du --save` adds to the same history from cron. CloudWatch's totals are left out: they include old versions, and beside a scan would read as growth. The largest 500 folders are kept by name and the rest as one sum, and a folder that may be in that sum is shown as unknown, never as empty (`core/usage_history.py`)
 - **Cost estimate** — on an AWS endpoint the usage report also prices the storage per class and shows what the STANDARD bytes would cost in IA, Glacier IR or Deep Archive, with the minimum-duration catch spelled out beside each one (storage only, us-east-1 list price)
 - **Bucket settings** (Tools → Bucket settings…) — lifecycle rules with a real editor (transitions, expiration, noncurrent versions, aborting incomplete uploads), the CORS document, the bucket policy (read-only until you tick "Allow editing", and JSON-checked before it is sent), default encryption, the bucket's own tags, static-website hosting, transfer acceleration, **Object Ownership**, **Intelligent-Tiering archive tiers** (each configuration is its own document, so saving one leaves the others alone), a read-only view of the event notifications, **Block Public Access** (all four flags, or removing the bucket-level setting), **server access logging**, a read-only view of the **replication** rules, and Object Lock state — all read in one background pass. The policy tab's **Insert template…** merges a reviewed statement (make a prefix publicly readable, allow another AWS account, refuse plain HTTP) into the document by `Sid` instead of handing you a blank box. A rule filtered by tag or object size is listed and summarized but not editable here, because rebuilding it from the prefix form would silently widen it. **Preview…** counts what a rule would delete or move now and later, before it is saved: it follows S3's timing (ages rounded up to midnight UTC, old versions aged from their replacement, the 128 KB transition minimum) and lists what a listing cannot tell it, such as Object Lock
 - **Runtime profile switch** — switch S3 accounts without restarting the app
@@ -188,6 +189,7 @@ s3duck/
 │   ├── commands.py      Command palette ranking, shortcut sheet rows
 │   ├── transfer_jobs.py Drag/paste → transfer rows
 │   ├── treemap.py       Squarified treemap layout and prefix tree
+│   ├── usage_history.py Saved usage counts and what grew between two
 │   ├── formatting.py    Number and byte rendering
 │   ├── table.py         CSV, TSV and JSON Lines as a table: parse, sort, filter
 │   ├── entries.py       Item, FSObjectType, PrefixDownloadPlan
@@ -264,8 +266,8 @@ s3duck/
 │   │                    vault, cdn, sync_jobs
 │   ├── widgets/         Listing view, charts, breadcrumb, second pane, queue
 │   │                    panel, profile picker, highlighters, click guard,
-│   │                    data table
-│   └── dialogs/         Dialogs grouped by area (35 modules, 65 dialogs)
+│   │                    data table, usage chart
+│   └── dialogs/         Dialogs grouped by area (36 modules, 66 dialogs)
 ├── diagnostics.py       Qt plugin / icon / library report (Tools → Diagnostics)
 ├── utils.py             Shared helpers — Crypto and CredentialStore, Qt thread
 │                        plumbing, ~/.aws parsing, credential expiry, local tree scan
@@ -380,6 +382,8 @@ s3duck/
 | `BucketSettingsDialog` | ui/dialogs/bucket_settings.py | Lifecycle, CORS, policy, encryption, tags, acceleration, website, events and Object Lock, read in one background pass |
 | `PaneCompareDialog` | ui/dialogs/compare.py | What differs between the two panes, and a copy either way |
 | `VersionDiffDialog` | ui/dialogs/versions.py | Coloured unified diff between two versions of one object |
+| `UsageHistoryDialog` | ui/dialogs/usage_history.py | Size over time of a counted location, and the folders that grew between two counts |
+| `UsageChart` | ui/widgets/usage_chart.py | One size-over-time line, with a readout under the pointer |
 | `SizeExplorerDialog` | ui/dialogs/usage.py | Treemap of a bucket by prefix, drilling down on a click |
 | `TreemapWidget` | ui/widgets/charts.py | One level of a prefix tree as proportional rectangles |
 | `LogFile` | utils.py | Rotating session log behind Tools → Report a problem |
@@ -651,6 +655,7 @@ window actually did:
 | `test_queue_outcomes.py` | How a job *ends*: done, cancelled or failed, and whether the user is told — the dialog as much as the row; and a read-only window refusing uploads and deletes while reads and downloads still work |
 | `test_queue_pause.py` | A paused ranged download finishing from its partial file, a paused batch not rewriting the objects it had finished, and a paused job written down, offered after a restart, restored still paused and completed |
 | `test_dual_pane.py` | The second pane on another profile's bucket — a copy across, a move back that removes the original — and an upload from the local half after a rename |
+| `test_usage_history.py` | Two scans of a real bucket from the window and one from `s3duck-cli du --save`, in one history |
 | `test_table_preview.py` | A CSV larger than the preview limit as a table, and an edit saved from it |
 | `test_media_preview.py` | The player opening a real object through its presigned link |
 | `test_bucket_access.py` | The Access, Logging and Replication tabs rendered from the server's answers, and a policy template the service accepts |

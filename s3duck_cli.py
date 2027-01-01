@@ -65,6 +65,7 @@ from core.transfer_settings import (
     apply_transfer_settings, rate_limit_now, read_transfer_settings,
 )
 from core.two_way import CONFLICT, state_path
+from core.usage_history import SCAN, history_dir, make_snapshot, save_snapshot
 from model import FSObjectType, Model, run_parallel, safe_local_path
 from profile_switcher import decrypt_profile, load_profiles
 from settings_store import SettingsStore
@@ -297,6 +298,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="s3://bucket/prefix/ or a wildcard")
     du.add_argument("-b", "--breakdown", action="store_true",
                     help="also a line for each top-level folder")
+    du.add_argument("--save", action="store_true",
+                    help="add the figures to the usage history the app "
+                         "charts (Tools > Usage history)")
     du.add_argument("--bytes", action="store_true",
                     help="exact byte counts instead of KB / MB / GB")
     _add_filters(du)
@@ -1142,6 +1146,14 @@ class Cli:
             shown = str(size) if self.args.bytes else _human_bytes(size)
             print(f"{shown:>14}  {count:>9}  {where}", file=self.out)
 
+        if self.args.save:
+            if self._rules or any(map(has_wildcard, self.args.location)):
+                # A partial count would read as shrinkage next to a full one.
+                raise CliError("du --save counts whole prefixes: no wildcard, "
+                               "--include or --exclude", EXIT_USAGE)
+            if not history_dir():
+                raise CliError("the usage history is turned off "
+                               "(S3DUCK_USAGE_DIR is empty)")
         for text in self.args.location:
             if not is_remote(text):
                 raise CliError(f"du measures s3:// locations only: {text}",
@@ -1181,6 +1193,10 @@ class Cli:
                         line(size, files,
                              where_here + " (files directly here)")
             line(total, count, where)
+            if self.args.save:
+                save_snapshot(history_dir(), model.profile_endpoint_url,
+                              bucket, base, make_snapshot(
+                                  time.time(), SCAN, total, count, groups))
         return EXIT_OK
 
     def cmd_presign(self):
